@@ -26,7 +26,10 @@ GHDL_FLAGS = --std=93 -fsynopsys -frelaxed --workdir=work -P$(UNISIM_DIR) -Pxpm
 GHDL_SYNTH_EXTRA = --vendor-library=unisim --vendor-library=xpm
 
 VHDL_FILES = $(addprefix $(SRC)/,$(shell cat $(VHDL_LST)))
-VLOG_FILES = $(addprefix $(SRC)/,$(shell cat $(VLOG_LST))) ddr3_top_wukong_stub.v
+VLOG_FILES = $(addprefix $(SRC)/,$(shell cat $(VLOG_LST))) \
+	$(SRC)/src/verilog/ddr3_top_wukong.v \
+	$(SRC)/src/verilog/ddr3_controller.v \
+	$(SRC)/src/verilog/ddr3_phy.v
 
 CHIPDB ?= ../../nextpnr-xilinx/chipdb
 NEXTPNR ?= ../../nextpnr-xilinx/build/nextpnr-xilinx

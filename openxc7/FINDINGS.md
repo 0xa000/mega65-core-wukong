@@ -1231,6 +1231,54 @@ H35. **2026-08-08: VIVADO A/B OF THE DDR3 LEAF — FASM-LEVEL VERDICT:
     H-series and TMDS) is cheap (~5 min Vivado run for a leaf) and
     should precede hardware for every new primitive class.
 
+H36. **2026-08-08: v24 (DDR3 UNSTUB) — GHDL EMITS VHDL `inout` TOP
+    PORTS AS "output" IN THE JSON; NEXTPNR THEN REJECTS THE PORT AS
+    UN-BUFFERED.** First full-mega65 build with the real UberDDR3
+    (Makefile: stub replaced by ddr3_top_wukong/controller/phy .v;
+    slow_devices: H21 expansionram_eternally_busy latch re-enabled
+    so busy clearing after calibration marks attic RAM present).
+    Synthesis fine; nextpnr died in IO buffer insertion: "IO port
+    'ddr3_dq[1]' is missing an IO buffer". Netlist inspection showed
+    the PHY's own IOBUF sits DIRECTLY on the top port bit — correct
+    structure — but the port's JSON direction is "output" where the
+    verilog frontend (ddr3 leaf, H34) emits "inout". Third
+    ghdl-yosys-plugin Verilog-parity gap (after `=> open` dangling
+    pins and ascending-range `upto`); silently breaks any VHDL
+    design with bidirectional pins under nextpnr. Trivial repro:
+    one entity with an inout port wired to an IOBUF blackbox,
+    compare port_directions against the read_verilog equivalent.
+    WORKAROUND (fixup_json.py step 4b): any top port with bits on an
+    IOBUF/IOBUFDS IO/IOB pin is rewritten to "inout"
+    (ddr3_dq/ddr3_dqs_p/ddr3_dqs_n). Upstream issue to draft
+    alongside the other two in upstream-issues/.
+
+H37. **2026-08-08: CROSS-TOOL EXPERIMENT — VIVADO P&R ON THE YOSYS
+    NETLIST ALSO FAILS 81 MHz PIXELCLOCK → THE NETLIST, NOT THE
+    PLACER/ROUTER, IS THE TIMING BOTTLENECK.** Setup
+    (himbaechel-wukong/mega65/vivado-xnetlist/): container_v25.json
+    (post-fixup, exactly what nextpnr routed) → yosys write_verilog
+    -noattr → Vivado 2023.2 synth_design (pass-through verified:
+    LUTs 48,020 vs 48,055, CARRY4/MUXF/DSP/BRAM/SRL/SERDES counts
+    IDENTICAL, only ~161 dead FDCEs pruned) → place+route, same
+    wukong.xdc. Pitfall en route: yosys write_verilog emits
+    real-typed parameters as STRINGS (.CLKFBOUT_MULT_F("27.000000"));
+    Vivado silently substitutes primitive DEFAULTS → MMCM/PLL VCO
+    DRC failures. sed to bare literals fixed it (same hazard class
+    as the ghdl real-generics issue, opposite direction).
+    RESULT (Intra Clock Table): clock81/pixelclock WNS -3.685 ns ⇒
+    ~62 MHz achieved (nextpnr: 73.3 by its own rougher model);
+    cpuclock ~29 MHz achieved vs nextpnr 31.8; WHS +0.054 all
+    domains (Vivado hold-fix routing works — cf. v25's two -0.05 ns
+    hold violations, router2 has no hold fixing). Overall WNS -12.4
+    is unconstrained inter-clock paths (vanilla flow false-paths
+    them; ignore). CONSEQUENCES: (a) full-Vivado closes this design
+    via SYNTHESIS depth, not P&R strength; (b) pixel/40.5 closure
+    work must target synthesis quality (abc9 depth, mux trees) or
+    RTL pipelining; (c) remaining matrix cell worth running: Vivado
+    synth → nextpnr P&R (write_edif/verilog → yosys → json), tests
+    whether himbaechel closes on a shallow netlist; (d) hold-fixing
+    is a concrete router2 gap worth an upstream note.
+
 ## Strip-list decisions
 
 - UberDDR3/attic: stubbed (this file). User confirmed sound/OPL can also be

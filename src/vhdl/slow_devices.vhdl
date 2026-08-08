@@ -341,13 +341,9 @@ begin
       --end if;
 
       -- Mark expansion RAM as present if the busy flag ever clears
-      -- openXC7 Wukong bring-up: attic RAM is a dead stub and the
-      -- ExpansionRAMReadWait state has no timeout (its ready-toggle wait
-      -- wedged the CPU; FINDINGS H21). Keep the RAM eternally busy so all
-      -- attic accesses take the instant dummy-response path.
-      -- if expansionram_busy='0' then
-      --   expansionram_eternally_busy <= '0';
-      -- end if;
+      if expansionram_busy='0' then
+        expansionram_eternally_busy <= '0';
+      end if;
 
       report "State = " & slow_state'image(state) & " expansionram_data_ready_toggle = "
         & std_logic'image(expansionram_data_ready_toggle)

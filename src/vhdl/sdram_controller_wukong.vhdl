@@ -216,6 +216,18 @@ architecture tacoma_narrows of sdram_controller_wukong is
   signal wb_ack   : std_logic;
   signal wb_rdata : std_logic_vector(127 downto 0);
 
+  -- Registered copies of everything coming back from the DDR3 controller.
+  -- The controller's alignment datapath is wire-dense and the placer pulls
+  -- it into the (equally wire-dense) CPU neighbourhood when these paths are
+  -- combinational; a register slice decouples the two placement-wise at the
+  -- cost of one 81 MHz cycle of attic latency. Note the FSM's *_CHECK_STALL
+  -- states sample stall one cycle after presenting stb, so with the
+  -- registered stall the check now sees the stall of exactly the stb cycle.
+  signal wb_stall_r : std_logic := '1';
+  signal wb_ack_r   : std_logic := '0';
+  signal wb_rdata_r : std_logic_vector(127 downto 0) := (others => '0');
+  signal debug_r    : std_logic_vector(31 downto 0) := (others => '0');
+
   signal reset_n_int : std_logic := '0';
   signal debug : std_logic_vector(31 downto 0);
 
@@ -348,41 +360,41 @@ begin
     end case;
   end process;
 
-  process (wb_rdata) is
+  process (wb_rdata_r, latched_address) is
   begin
     case latched_address(3 downto 0) is
       when "0000" =>
-        read_burst_byte <= wb_rdata(7 downto 0);
+        read_burst_byte <= wb_rdata_r(7 downto 0);
       when "0001" =>
-        read_burst_byte <= wb_rdata(15 downto 8);
+        read_burst_byte <= wb_rdata_r(15 downto 8);
       when "0010" =>
-        read_burst_byte <= wb_rdata(23 downto 16);
+        read_burst_byte <= wb_rdata_r(23 downto 16);
       when "0011" =>
-        read_burst_byte <= wb_rdata(31 downto 24);
+        read_burst_byte <= wb_rdata_r(31 downto 24);
       when "0100" =>
-        read_burst_byte <= wb_rdata(39 downto 32);
+        read_burst_byte <= wb_rdata_r(39 downto 32);
       when "0101" =>
-        read_burst_byte <= wb_rdata(47 downto 40);
+        read_burst_byte <= wb_rdata_r(47 downto 40);
       when "0110" =>
-        read_burst_byte <= wb_rdata(55 downto 48);
+        read_burst_byte <= wb_rdata_r(55 downto 48);
       when "0111" =>
-        read_burst_byte <= wb_rdata(63 downto 56);
+        read_burst_byte <= wb_rdata_r(63 downto 56);
       when "1000" =>
-        read_burst_byte <= wb_rdata(71 downto 64);
+        read_burst_byte <= wb_rdata_r(71 downto 64);
       when "1001" =>
-        read_burst_byte <= wb_rdata(79 downto 72);
+        read_burst_byte <= wb_rdata_r(79 downto 72);
       when "1010" =>
-        read_burst_byte <= wb_rdata(87 downto 80);
+        read_burst_byte <= wb_rdata_r(87 downto 80);
       when "1011" =>
-        read_burst_byte <= wb_rdata(95 downto 88);
+        read_burst_byte <= wb_rdata_r(95 downto 88);
       when "1100" =>
-        read_burst_byte <= wb_rdata(103 downto 96);
+        read_burst_byte <= wb_rdata_r(103 downto 96);
       when "1101" =>
-        read_burst_byte <= wb_rdata(111 downto 104);
+        read_burst_byte <= wb_rdata_r(111 downto 104);
       when "1110" =>
-        read_burst_byte <= wb_rdata(119 downto 112);
+        read_burst_byte <= wb_rdata_r(119 downto 112);
       when others =>
-        read_burst_byte <= wb_rdata(127 downto 120);
+        read_burst_byte <= wb_rdata_r(127 downto 120);
     end case;
   end process;
 
@@ -401,8 +413,14 @@ begin
     else
       if rising_edge(pixelclock) then
 
-        sdram_ack   <= wb_ack;
-        sdram_stall <= wb_stall;
+        -- Register slice on everything returned by the DDR3 controller
+        wb_stall_r <= wb_stall;
+        wb_ack_r   <= wb_ack;
+        wb_rdata_r <= wb_rdata;
+        debug_r    <= debug;
+
+        sdram_ack   <= wb_ack_r;
+        sdram_stall <= wb_stall_r;
 
         wb_stb   <= '0';
         wb_we    <= '0';
@@ -416,7 +434,7 @@ begin
         current_cache_line_valid <= '0';
 
         -- Ensure we go non-busy eventually (temporary hack).
-        if debug(4 downto 0) = "10111" then
+        if debug_r(4 downto 0) = "10111" then
           calib_complete <= '1';
           if (sdram_state = IDLE) then
             busy <= '0';
@@ -680,7 +698,7 @@ begin
                 latched_address <= address;
                 busy <= '1';
 
-                if wb_stall = '0' then
+                if wb_stall_r = '0' then
                   wb_stb  <= '1';
                   wb_we   <= '0';
                   wb_addr <= "0" & std_logic_vector(address(26 downto 4));
@@ -760,7 +778,7 @@ begin
 
                 busy <= '1';
 
-                if wb_stall = '0' then
+                if wb_stall_r = '0' then
                   wb_stb   <= '1';
                   wb_we    <= '1';
                   wb_addr  <= write_cache_address;
@@ -777,7 +795,7 @@ begin
 
           when SDRAM_READ_WAIT_STALL =>
 
-            if wb_stall = '0' then
+            if wb_stall_r = '0' then
                 wb_stb  <= '1';
                 wb_we   <= '0';
                 wb_addr <= "0" & std_logic_vector(latched_address(26 downto 4));
@@ -786,7 +804,7 @@ begin
 
           when SDRAM_WRITE_WAIT_STALL =>
 
-            if wb_stall = '0' then
+            if wb_stall_r = '0' then
                 wb_stb      <= '1';
                 wb_we       <= '1';
                 wb_addr     <= write_burst_address_latched;
@@ -797,9 +815,9 @@ begin
 
           when SDRAM_READ_CHECK_STALL =>
 
-            if wb_stall = '1' then
+            if wb_stall_r = '1' then
               sdram_state <= SDRAM_READ_WAIT_STALL;
-            elsif wb_ack = '1' then
+            elsif wb_ack_r = '1' then
               rdata             <= unsigned(read_burst_byte);
               --data_ready_toggle      <= not last_data_ready_toggle;
               --last_data_ready_toggle <= not last_data_ready_toggle;
@@ -812,7 +830,7 @@ begin
 
           when SDRAM_READ_WAIT_ACK =>
 
-            if wb_ack = '1' then
+            if wb_ack_r = '1' then
               rdata <= unsigned(read_burst_byte);
               --data_ready_toggle      <= not last_data_ready_toggle;
               --last_data_ready_toggle <= not last_data_ready_toggle;
@@ -823,9 +841,9 @@ begin
 
           when SDRAM_WRITE_CHECK_STALL =>
 
-            if wb_stall = '1' then
+            if wb_stall_r = '1' then
               sdram_state <= SDRAM_WRITE_WAIT_STALL;
-            elsif wb_ack = '1' then
+            elsif wb_ack_r = '1' then
               sdram_state <= IDLE;
               busy        <= '0';
             else
@@ -834,7 +852,7 @@ begin
 
           when SDRAM_WRITE_WAIT_ACK =>
 
-            if wb_ack = '1' then
+            if wb_ack_r = '1' then
               sdram_state <= IDLE;
               busy        <= '0';
             end if;
