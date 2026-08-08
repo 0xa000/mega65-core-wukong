@@ -41,6 +41,7 @@ end entity audio_clock;
 architecture synth of audio_clock is
 
     signal locked   : std_logic;     -- MMCM lock status
+    signal locked_sync : std_logic_vector(2 downto 0) := (others => '0');
     signal clk_60_u : std_logic;     -- 60MHz unbuffered clock
     signal clk_60   : std_logic;     -- 60MHz intermediate clock
     signal clk_u    : std_logic;     -- unbuffered output clock
@@ -54,18 +55,31 @@ architecture synth of audio_clock is
 
 begin
 
-    process(locked,clk)
+    -- LOCKED is asynchronous, and the MMCM site pin has a single escape
+    -- wire into fabric — synchronise it once here and fan out the
+    -- registered copy only. (clk stops when lock is lost, so the
+    -- synchroniser then simply holds its state.)
+    process(clk)
     begin
-        if locked = '0' then
-            count <= 0;
-            clken <= '0';
-        elsif rising_edge(clk) then
-            clken <= '0';
-            if count = ratio-1 then
+        if rising_edge(clk) then
+            locked_sync <= locked_sync(1 downto 0) & locked;
+        end if;
+    end process;
+
+    process(clk)
+    begin
+        if rising_edge(clk) then
+            if locked_sync(2) = '0' then
                 count <= 0;
-                clken <= '1';
+                clken <= '0';
             else
-                count <= count + 1;
+                clken <= '0';
+                if count = ratio-1 then
+                    count <= 0;
+                    clken <= '1';
+                else
+                    count <= count + 1;
+                end if;
             end if;
         end if;
     end process;
@@ -176,7 +190,7 @@ begin
             O   => clk_60
         );
 
-    rsto <= not locked;
+    rsto <= not locked_sync(2);
 
     process(clk_60)
     begin

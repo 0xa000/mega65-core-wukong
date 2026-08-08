@@ -32,20 +32,20 @@
 reg [`MICROCODE_BITS] mc_out;
 (* rom_style = "block" *) reg [`MICROCODE_BITS] mc[0:2047];
 
-// synthesis translate off
+// synthesis translate_off
 reg [12:0] i;
-// synthesis translate on
+// synthesis translate_on
 
 initial begin
 
-// synthesis translate off
+// synthesis translate_off
 // Init all microcode slots we haven't implemented with a state that halts
 for( i = 0; i < 2048; i = i + 1 ) 
 begin
    mc[i][`TNEXT_BITS] = `TKL;
    //$display("init %d",i);
 end
-// synthesis translate on
+// synthesis translate_on
 
                             `BRK(8'h00)       // BRK
                             

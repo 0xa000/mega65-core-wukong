@@ -286,7 +286,7 @@ architecture beh of sid_coeffs is
     x"75", x"e7", x"7b", x"e7", x"82", x"e7", x"85", x"e7", x"8c", x"e7", x"92", x"e7", x"99", x"e7", x"a0", x"e7"
     );
 
-  shared variable coef : mtype := coef_init;
+  signal coef : mtype := coef_init;
   signal douta_reg, ram_data_a : unsigned(7 downto 0) := (others => '0');
   signal doutb_reg, ram_data_b : unsigned(7 downto 0) := (others => '0');
 begin
@@ -295,9 +295,13 @@ begin
   begin  -- process porta
     if rising_edge(clka) then
       if ena = '1' then
-        douta <= coef(to_integer(addra));
+        -- Read gated by not-write (NO_CHANGE mode): an ungated read needs
+        -- READ_FIRST, which yosys forbids on dual-clock xilinx BRAMs and
+        -- falls back to LUTRAM.
         if wea = '1' then
-          coef(to_integer(addra)) := dia;
+          coef(to_integer(addra)) <= dia;
+        else
+          douta <= coef(to_integer(addra));
         end if;
       end if;
     end if;
@@ -322,9 +326,9 @@ begin
     if rising_edge(clkb) then
       if enb = '1' then
         doutb <= coef(to_integer(addrb));
-        if web = '1' then
-          coef(to_integer(addrb)) := dib;
-        end if;
+        -- Port B write removed: the only instantiation (multisid.vhdl) ties
+        -- web => '0', and GHDL synthesis cannot handle a shared-variable RAM
+        -- written from two processes (Vivado-only template).
       end if;
     end if;
   end process portb;

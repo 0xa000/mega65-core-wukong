@@ -217,9 +217,40 @@ architecture Behavioral of sid6581 is
   signal ff1					: std_logic := '1';
   
   signal last_clk_1mhz : std_logic := '0';
-  
+
+  -- Component declaration so GHDL treats the Verilog sid_voice_8580 module as
+  -- a blackbox ('entity work.sid_voice_8580' mixed-language binding is
+  -- Vivado-only).
+  component sid_voice_8580 is
+    port (
+      cpuclock : in std_logic;
+      clock : in std_logic;
+      ce_1m : in std_logic;
+      reset : in std_logic;
+      freq_lo : in unsigned(7 downto 0);
+      freq_hi : in unsigned(7 downto 0);
+      pw_lo : in unsigned(7 downto 0);
+      pw_hi : in unsigned(7 downto 0);
+      control : in unsigned(7 downto 0);
+      att_dec : in unsigned(7 downto 0);
+      sus_rel : in unsigned(7 downto 0);
+      osc_msb_in : in std_logic;
+      st_out : in unsigned(7 downto 0);
+      p_t_out : in unsigned(7 downto 0);
+      ps_out : in unsigned(7 downto 0);
+      pst_out : in unsigned(7 downto 0);
+      sawtooth : out unsigned(11 downto 0);
+      supersawtooth : out unsigned(11 downto 0);
+      triangle : out unsigned(11 downto 0);
+      osc_msb_out : out std_logic;
+      signal_out : out unsigned(11 downto 0);
+      osc_out : out unsigned(7 downto 0);
+      env_out : out unsigned(7 downto 0)
+      );
+  end component;
+
 -------------------------------------------------------------------------------
-  
+
 begin
   
   sid_tables0: entity work.sid_tables
@@ -290,7 +321,7 @@ begin
       voice					=> voice_3
       );
   
-  sid_voice_8580_1: entity work.sid_voice_8580
+  sid_voice_8580_1: sid_voice_8580
     port map(
       cpuclock => cpuclock,
       clock                           => cpuclock,
@@ -316,7 +347,7 @@ begin
       signal_out					=> voice_1_8580
       );
   
-  sid_voice_8580_2: entity work.sid_voice_8580
+  sid_voice_8580_2: sid_voice_8580
     port map(
       cpuclock => cpuclock,
       clock                           => cpuclock,
@@ -342,7 +373,7 @@ begin
       signal_out					=> voice_2_8580
       );
   
-  sid_voice_8580_3: entity work.sid_voice_8580
+  sid_voice_8580_3: sid_voice_8580
     port map(
       cpuclock => cpuclock,
       clock                           => cpuclock,

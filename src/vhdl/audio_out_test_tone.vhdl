@@ -65,6 +65,12 @@ architecture synth of audio_out_test_tone is
   signal pcm_l_int : std_logic_vector(19 downto 0) := (others => '0');
   signal pcm_r_int : std_logic_vector(19 downto 0) := (others => '0');
 
+  -- internal copies of the audio clock outputs: VHDL-93 forbids associating
+  -- an out formal (audio_clock's rsto/clk/clken) with a buffer-mode actual
+  signal pcm_rst_i : std_logic;
+  signal pcm_clk_i : std_logic;
+  signal pcm_clken_i : std_logic;
+
 begin
 
     CLOCK: entity work.audio_clock
@@ -76,17 +82,21 @@ begin
         select_44100 => select_44100,
             rsti    => ref_rst,
             clki    => ref_clk,
-            rsto    => pcm_rst,
-            clk     => pcm_clk, -- = ~12.228 MHz
-            clken   => pcm_clken -- = sample strobe
+            rsto    => pcm_rst_i,
+            clk     => pcm_clk_i, -- = ~12.228 MHz
+            clken   => pcm_clken_i -- = sample strobe
         );
 
-    process(pcm_rst,pcm_clk)
+    pcm_rst <= pcm_rst_i;
+    pcm_clk <= pcm_clk_i;
+    pcm_clken <= pcm_clken_i;
+
+    process(pcm_rst_i,pcm_clk_i)
     begin
-        if pcm_rst = '1' then
+        if pcm_rst_i = '1' then
 
 
-        elsif rising_edge(pcm_clk) then
+        elsif rising_edge(pcm_clk_i) then
 
           -- Receive samples via slow toggle clock from CPU clock domain
           if last_sample_ready_toggle /= sample_ready_toggle then

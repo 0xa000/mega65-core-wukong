@@ -136,6 +136,9 @@ architecture behavioural of framepacker is
   signal x_counter : integer range 0 to 4095 := 0;
   signal bit_queue_len : integer range 0 to 32 := 0;
   signal bit_queue : std_logic_vector(31 downto 0) := (others => '0');
+  -- ghdl-yosys cannot synthesise slices whose width depends on a signal;
+  -- the bit_queue updates below use shift/mask forms built from this
+  constant ALL_ONES32 : unsigned(31 downto 0) := (others => '1');
   signal bits_appended : integer range 0 to 32 := 0;
   signal new_bits : std_logic_vector(31 downto 0) := (others => '0');
   signal rle_count : integer range 0 to 255 := 0;
@@ -390,7 +393,7 @@ begin  -- behavioural
       -- Also, we can make the buffer to double duty, by encodin the RLE tokens
       -- as it goes.
       if bit_queue_len /= 0 then
-        report "Existing bit queue = %" & to_string(bit_queue(31 downto (32 - bit_queue_len)));
+        report "Existing bit queue = %" & to_string(bit_queue) & " (len=" & integer'image(bit_queue_len) & ")";
 --      else
 --        report "Bit queue empty.";
       end if;
@@ -465,8 +468,12 @@ begin  -- behavioural
               bit_queue(31 downto 8) <= bit_queue(23 downto 0);
               -- Only stuff bits if they fit
               if (bit_queue_len - 8 + bits_appended) < 31 then
-                bit_queue(31 - (bit_queue_len - 8) downto 0)
-                  <= new_bits(31 downto (bit_queue_len - 8));
+                -- keep the (bit_queue_len-8) bits still queued, append
+                -- new_bits directly below them (shift/mask form)
+                bit_queue <= ((bit_queue(23 downto 0) & x"00")
+                              and not std_logic_vector(shift_right(ALL_ONES32, bit_queue_len - 8)))
+                             or (std_logic_vector(shift_right(unsigned(new_bits), bit_queue_len - 8))
+                                 and std_logic_vector(shift_right(ALL_ONES32, bit_queue_len - 8)));
                 bit_queue_len <= bit_queue_len - 8 + bits_appended;
               end if;
             elsif (bit_queue_len + bits_appended) > 7 then
@@ -577,8 +584,10 @@ begin  -- behavioural
                 bit_queue_len <= (bit_queue_len + rle_count) - 8;
                 next_byte_valid := '1';
                 next_byte := bit_queue(31 downto 24);
-                bit_queue(31 downto 8) <= bit_queue(23 downto 0);
-                bit_queue((31-bit_queue_len+8) downto 0) <= (others => '0');
+                -- shift up a byte, keeping only the (bit_queue_len-8)
+                -- still-queued bits (shift/mask form)
+                bit_queue <= (bit_queue(23 downto 0) & x"00")
+                             and not std_logic_vector(shift_right(ALL_ONES32, bit_queue_len - 8));
                 if rle_count > 7 then
                   rle_count <= rle_count - 8;
                 else
@@ -593,12 +602,14 @@ begin  -- behavioural
                 if (bit_queue_len + rle_count) > 7 then
                   bit_queue_len <= (bit_queue_len + rle_count) - 8;
                   next_byte_valid := '1';
-                  next_byte := bit_queue(31 downto 24);
-                  next_byte((7 - bit_queue_len) downto 0) := (others => '0');
+                  -- top bit_queue_len bits of the queue, zero-padded
+                  next_byte := bit_queue(31 downto 24)
+                               and not std_logic_vector(shift_right(unsigned'("11111111"), bit_queue_len));
                   bit_queue(31 downto 0) <= (others => '0');
                 else
                   bit_queue_len <= (bit_queue_len + rle_count);
-                  bit_queue(31 - bit_queue_len downto 0) <= (others => '0');
+                  -- zero everything below the top bit_queue_len bits
+                  bit_queue <= bit_queue and not std_logic_vector(shift_right(ALL_ONES32, bit_queue_len));
                 end if;
                 rle_count <= 0;
               end if;              

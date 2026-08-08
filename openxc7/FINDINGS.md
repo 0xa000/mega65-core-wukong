@@ -1,0 +1,1237 @@
+# mega65-core-wukong × openXC7 recon findings
+
+Date started: 2026-07-25. Goal: catalogue every wrinkle in getting the Wukong
+mega65-core target through ghdl + yosys + nextpnr-xilinx (openXC7), with
+UberDDR3 attic RAM dropped.
+
+## Build setup
+
+- Source list extracted from `vivado/wukong_gen.tcl` → `openxc7/vhdl.lst` (143
+  + 2 added) and `openxc7/verilog.lst` (28; DDR3 trio dropped, `opl3.vh` is an
+  include).
+- UberDDR3 (`ddr3_controller.v`, `ddr3_phy.v`, `ddr3_top_wukong.v`) replaced by
+  `openxc7/ddr3_top_wukong_stub.v` (acks all wishbone, returns 0, calib=1) so
+  `sdram_controller_wukong.vhdl` + `slow_devices` still elaborate.
+- Generated VHDL (hyppo, charrom, shadowram, colourram, oskmem, termmem,
+  version) produced by `make preliminaries`. The "broken build" was just empty
+  submodules: `Ophis` and `cbmconvert` needed `git submodule update --init
+  --force` (they existed in .git but had empty worktrees).
+- `driverom1541.vhdl` generated with zero-filled ROM images via
+  `src/tools/mkdriverom` (real 1541 ROMs live outside the repo). Dead code
+  (`if false generate` in iomapper) but GHDL still analyzes it.
+
+## Wrinkle catalogue (analysis phase — all resolved, ghdl -m exits 0)
+
+1. **VHDL standard must be 93, not 08.** `sid_voice.vhdl` uses `release` as an
+   enum literal (reserved word in VHDL-2008). The repo's own sim flow uses
+   ghdl default std. Flow uses `--std=93 -fsynopsys -frelaxed`.
+2. **UNISIM: components-only library required.** Full Vivado unisim sim models
+   fail analysis under `-fsynopsys` (XADC.vhd `=` overload ambiguity vs
+   std_logic_signed). Fix: analyze only `unisim_VCOMP.vhd` (component decls)
+   into a local `unisim` lib → all primitive instances stay blackboxes, which
+   is what synth_xilinx wants anyway. Same trick as wukong-hdmi's blackbox
+   package, generalized.
+3. **XPM library needed** (`vga_to_hdmi.vhdl`, `upscaler.vhdl`:
+   xpm_cdc_single/array_single/pulse/handshake). Fix: analyze Vivado's
+   `xpm_VCOMP.vhd` into an `xpm` lib; feed `xpm_cdc.sv` to yosys via
+   `read_verilog -sv` for implementations.
+4. **Mixed-language `entity work.X` bindings are Vivado-only.** GHDL needs
+   component instantiation (unbound component → yosys blackbox → linked to the
+   Verilog module by name). Sites patched:
+   - `sid_6581.vhdl`: 3× `sid_voice_8580` → component (declaration added).
+   - `slow_devices.vhdl`: `opl2` → component (declaration already existed in
+     the file — only the instantiation needed changing!).
+   - `internal1541.vhdl` (dead code): needs units `cpu6502` and `driverom1541`
+     at analysis; added `simple_cpu6502.vhdl` + generated `driverom1541.vhdl`
+     to the file list instead of patching.
+5. **Port range mismatch** `keyboard_complex` → `keyboard_to_matrix_wukong`:
+   `matrix_col_idx : integer range 0 to 8` vs driving signal `range 0 to 15`.
+   Vivado tolerates, GHDL errors. Widened to 0..15 (matches the standard
+   `keyboard_to_matrix.vhdl`).
+6. **VHDL-93 buffer-port association**: `audio_out_test_tone.vhdl` connected
+   audio_clock's `out` formals directly to its own `buffer`-mode ports
+   (illegal in 93, OK in 08). Rerouted through internal `_i` signals.
+
+Remaining analysis warnings: 67, all benign (unbound blackbox instances,
+default-configuration notes, name hiding).
+
+## Synthesis phase
+
+7. **Vivado 2023.2's `xpm_cdc.sv` no longer parses in yosys** (macro-heavy SV,
+   `ifdef sim-only registers). Wrote plain-Verilog implementations of the four
+   used primitives in `openxc7/xpm_cdc_impl.v` (single, array_single, pulse,
+   handshake) following documented XPM behaviour, with ASYNC_REG attributes.
+8. **`// synthesis translate off` (space, no underscore)** in `6502_top.v` and
+   `6502_ucode.v`. Vivado accepts both spellings; yosys only honors
+   `translate_off`/`translate_on`. Without it, a sim-only `$finish` in
+   6502_top.v is a hard yosys error. Patched to underscore form (Vivado
+   accepts it too → upstreamable). Note: in 6502_ucode.v the guarded block is
+   the microcode-ROM default-init loop, so skipping it matches Vivado
+   semantics exactly.
+
+First GHDL-elaboration sweep found 9 errors in 6 files (then a ghdl crash,
+`CONSTRAINT_ERROR elab-vhdl_context.adb:756`, presumably error-recovery
+fallout — worth a ghdl bug report if reproducible in isolation):
+
+9. **gs4510 math unit output bus is a registered internal tristate** — all 16
+   units (multiply32 ×8, shifter32 ×4, divider32 ×4) drive
+   `math_output_value_low/high`, each outputting 'Z' when not selected.
+   Vivado converts internal tristates to muxes; GHDL synth refuses multiple
+   drivers outright. Fix: per-unit output array + explicit mux selected by
+   `math_output_counter` delayed one mathclock cycle (cycle-exact with the old
+   bus, since exactly one unit drove per cycle). Units' 'Z' branches removed
+   (hold last value instead).
+10. **viciv `palette_fastio_address` assigned in both comb and clocked regions
+    of the giant register process** (line 1304). GHDL: "clocked logic requires
+    clocked logic on else part". Fix: clocked write path renamed to
+    `palette_fastio_address_reg`; comb read path gets default
+    `<= palette_fastio_address_reg` and overrides during palette reads.
+11. **ram32x1024 (palette RAM) is the Vivado shared-variable TDP template**
+    written from two processes (cpuclock + pixelclock). GHDL refuses
+    multi-process shared-variable writes. Both instantiations tie `web` to
+    zeros, so port B write loop deleted → single-writer, dual-clock read.
+12. **pixel_driver `cv_pixel_strobe` double-driven**: concurrent selected
+    assignment (from the 3 frame generators) AND a clocked assignment in the
+    composite-video process. `cv_pixel_strobe_int` was declared but unused —
+    clocked assignment redirected there. Revisit if composite video is ever
+    wanted (probably an upstream bug: _int looks like an unfinished rename).
+13. **iomapper `capslock_from_keymapper` double-driven**: keymapper's
+    `capslock_out` + c65uart's `porte(0)` (inout formal counts as a driver for
+    the whole port even though the drive loop skips bit 0). Fix: c65uart port
+    split — `porte` narrowed to (7 downto 1), new `capslock_in : in` port.
+14b. **sprite.vhdl: variable default value depends on a signal**
+    (`variable sprite_number_mod_4 ... := (sprite_number mod 4) * 2`). GHDL
+    synth rejects signal-dependent variable initializers. Moved computation to
+    the top of the process body (sprite_number is constant per instance).
+14c. **ps2_to_matrix.vhdl: clocked process with combinational tail** reading
+    the clocked region's variables (keyram write logic after `end if` of
+    rising_edge). Moved the tail inside the clocked block — behaviour
+    identical (signals still transition post-edge, RAM samples next edge).
+14. **framepacker uses dynamically-bounded slices** (`bit_queue(31 - (len-8)
+    downto 0) <= ...`) — GHDL: "slice bounds must be constant or dynamic
+    (canonical form)". It's the ethernet video streamer, on the strip list
+    anyway → replaced by `openxc7/framepacker_stub.vhdl` in vhdl.lst.
+
+15. **ghdl-yosys-plugin importer: "wire not found for $posedge"** while
+    importing iomapper, even though standalone `ghdl --synth` succeeds.
+    Debug technique that found it: `ghdl --synth --out=verilog` and grep the
+    netlist for `posedge` outside `always @` headers → found
+    `assign n673 = 1'b0; // posedge` feeding a mux on `key_presenting`.
+    Root cause: `key_presenting : inout` on c65uart (with default) is only
+    ever *read* there, but the phantom inout driver + iomapper's real clocked
+    driver made GHDL synthesize an edge-as-value resolution net. The plugin's
+    get_src() has no case for Id_Posedge → hard error. Fixed by changing the
+    port to `in`. (Two upstream reports possible: plugin should at least name
+    the offending net; mega65-core should not declare read-only ports inout.)
+    Watch for the same pattern on other read-only inout ports (machine.vhdl
+    has several: j21out, slow_prefetched_request_toggle, hpd_a, i2c pads...).
+
+16. **Verilog→VHDL references need extra GHDL tops.** monitor_ctrl.v
+    instantiates the VHDL entities `uart_rx_buffered` and `UART_TX_CTRL`
+    (Vivado binds these by name across languages). Their src/verilog/*.v
+    namesakes are empty port-shells (Vivado-side blackboxes) — linking those
+    would silently kill the serial monitor. GHDL only gives *top-level*
+    modules unmangled names, so the fix is: drop the .v shells from
+    verilog.lst and elaborate the two entities as additional `ghdl` tops in
+    the same yosys run (the plugin's `ghdl` command is happily re-invocable;
+    already-imported blackboxes are skipped, only non-blackbox re-definition
+    is an error, ghdl.cc:699). Notes: (a) they also need their own `ghdl -m`
+    passes — they're outside container's VHDL dependency cone; (b) GHDL
+    preserves the *source-code case* of entity/port names (`UART_RX` stays
+    uppercase), and the Verilog instantiations match the VHDL source
+    spellings exactly, so case-sensitive yosys linking Just Works — no
+    renames needed.
+
+17. **monitor_mem.v blocking-assignment RAM defeats yosys memory inference.**
+    The 4KB monitor program RAM uses the write-first idiom
+    `ram[addr] = di; do = ram[addr];` (blocking). Vivado infers a write-first
+    BRAM; yosys's Verilog frontend mem2reg's it into 32k flip-flops + a
+    4096-way byte mux ("Replacing memory \ram with list of registers",
+    because of the blocking read-after-write on line 531). Beyond wrecking
+    the LUT budget, PROC_MUX then crawls: measured 17 words/min over 8195
+    per-word decoders ≈ 7 h for that one pass. Fix: switch the always block
+    to non-blocking (`<=`) — standard BRAM template, infers cleanly. Semantic
+    delta: read-during-write to the same address now returns old data
+    (read-first) instead of new; the monitor CPU never reads and writes the
+    same address in one cycle, so this is harmless. Upstreamable, but note
+    monitor_mem.v embeds the generated monitor program image — check whether
+    the file is regenerated by the monitor build before PRing.
+    (Same mem2reg warning fires for small opl2/envelope register arrays —
+    those are a few words each and fine as registers.)
+
+18. **yosys assert on dual-clock shared-variable RAMs** (`Assert 'port.clk ==
+    wport.clk' failed in kernel/mem.cc:532`, during MEMORY_DFF). GHDL models
+    a shared-variable read from a second process as a transparent/collision
+    read port; when that port's clock differs from the write port's, yosys's
+    memory model can't represent it and hits an internal assert instead of a
+    graceful error (upstreamable yosys/plugin issue). Triggered first by
+    colourram (`ram8x32k`: write+read on clka, read on clkb). Live modules
+    with the same pattern, all actually single-writer: colourram, shadowram
+    (chipram), ram32x1024 (palette), sid_coeffs (web tied to '0' at its only
+    instantiation, and clka=clkb there anyway). Fix for all four: `shared
+    variable` → `signal`, `:=` → `<=`, and delete sid_coeffs' dead port-B
+    write. Semantic delta: shadowram/ram32x1024 port-A read-during-write now
+    returns old data instead of new (write-first → read-first); no user
+    reads and writes the same address in one cycle. dpram8x4096/driverom/
+    driverom1541/chipram8bit share the template but are dead code (never
+    imported into the netlist) — left untouched.
+
+19. **Round-9 full synthesis "succeeded" but chipram landed in LUTRAM: 24576×
+    RAM128X1D + ~24k LCs of muxing** (more SLICEM LUTs than the chip has).
+    Root-cause chain, proven with reduced test cases (scratchpad/memtest):
+    - GHDL's VHDL signal semantics make every RAM read "old data" →
+      the shared write+read port needs BRAM WRITE_MODE=READ_FIRST
+      (`rdwr old` in yosys memory_libmap terms).
+    - synth_xilinx passes `-D HAS_CONFLICT_BUG` for xc7 (the S6/V6
+      READ_FIRST-with-async-clocks erratum): in brams_xc4v.txt, READ_FIRST
+      then requires *both TDP ports in one clock domain* (`clock posedge
+      "C"`).
+    - shadowram = write+ungated-read on ClkA, read on ClkB → no valid BRAM
+      mapping → silent fallback to $__XILINX_LUTRAM_DP_. (With `ram_style=
+      block` attribute — which GHDL forwards! — it errors "no valid mapping"
+      instead.)
+    - 1w+1r cross-clock (no shared port) maps fine: 96 RAMB36E1.
+    Fix: gate the same-clock read with the write's else-branch → the shared
+    port becomes NO_CHANGE mode, which has no clock-domain restriction.
+    Semantic delta: during a write cycle the read output holds its previous
+    value instead of returning the old memory word — no consumer cares.
+    Applied to: shadowram (chipram), ram32x1024 (VIC-IV palette), sid_coeffs,
+    charrom (NB: charrom.vhdl is a *generated* file — the fix must go into
+    the generator for a real PR; colourram was already gated this way, which
+    is why it mapped to BRAM).
+    Upstream angle: memory_libmap could allow READ_FIRST + async clocks when
+    the cross-port collision is a don't-care, or at least warn when a forced
+    fallback explodes a memory into >1000 LUTRAM cells.
+
+20. **Leftover netlist junk for nextpnr**: 102 `$_TBUF_` cells (fastio 'Z'-bus
+    internal tristates; also the source of the 16 harmless "multiple
+    conflicting drivers" check warnings) and 2 `$print` cells (report
+    statements). nextpnr-xilinx accepts neither. Fix in flow: `tribuf -merge
+    -logic` after the ghdl imports (same tristate→one-hot-mux conversion
+    Vivado does) and `delete t:$print` before write_json.
+
+## Utilization vs xc7a100t budget
+
+Round 12 (2026-07-26), flattened netlist, all memories mapped sanely,
+tristates converted, nextpnr-ready:
+
+| resource   | used                    | budget (xc7a100t)   | note |
+|------------|-------------------------|---------------------|------|
+| LCs (est.) | 33,739                  | 63,400 LUT6         | 53% — comfortable |
+| LUT cells  | 47,522 (+ FF 25,172)    |                     | |
+| BRAM       | 120×RAMB36 + 12×RAMB18  | 135 RAMB36          | ≈126 equiv = 93% — the real pinch point |
+| DSP48E1    | 116                     | 240                 | fine |
+| LUTRAM     | 256×RAM256X1S + 27×RAM128X1S | SLICEM budget  | small stuff, fine |
+
+(Hierarchical round-10b estimate was 54k LCs; flattening enabled cross-module
+optimization, -38%.) Sound/OPL tie-off (user-approved option) would free
+roughly 3-4k LCs and a few BRAMs if ever needed.
+
+Flow notes: `hierarchy -top container; flatten; tribuf -merge -logic;` before
+`synth_xilinx -flatten`, then `delete t:$print; delete t:$scopeinfo;` before
+write_json (nextpnr chokes on all three cell/construct kinds).
+
+21. **openXC7 nextpnr-xilinx cannot pack single-port LUTRAM primitives**:
+    RAM32X1S/64X1S/128X1S/256X1S all hit "Cannot pack unsupported primitive"
+    (pack_dram.cc:434) — only the dual-port D variants and the RAM32M/64M
+    multi-bit forms are implemented. yosys's memory_libmap freely emits
+    RAM256X1S/RAM128X1S for single-port LUTRAMs (oskmem, termmem, …). Fix:
+    `openxc7/lutram_s_map.v` techmap rewriting RAM128X1S → RAM128X1D (dual
+    read port unused) and RAM256X1S → 2×RAM128X1D + WE decode + output mux;
+    run after synth_xilinx, before write_json. Gotcha: because the map runs
+    post-synth, its glue must be explicit LUT2/LUT3 primitives — RTL
+    operators stay as generic $and/$not/$mux cells, which nextpnr's timing
+    analyser then rejects ("incomplete specification of timing ports" — the
+    round-3 P&R failure after the TRNG fix). (Upstream candidates: teach
+    pack_dram the S variants, or make synth_xilinx's lutram library
+    nextpnr-aware.)
+
+22. **neoTRNG ring oscillators are fatal combinatorial loops for nextpnr.**
+    gs4510's trng0 (neoTRNG V2) builds entropy from latch/inverter chains
+    (`inv_chain_s/_l`) — deliberate combinational loops, guarded in Vivado by
+    ALLOW_COMBINATORIAL_LOOPS attributes that yosys/nextpnr ignore. nextpnr
+    packs them fine but dies building the timing graph ("timing analysis
+    failed due to presence of combinatorial loops"). Fix: neoTRNG has a
+    built-in `IS_SIM` generic that swaps the oscillators for a clocked
+    16-bit LFSR — set `IS_SIM => true` at the gs4510 instantiation
+    (gs4510.vhdl:1594). Randomness quality drops from TRNG to PRNG ($D7EF
+    CPU random register); acceptable for bring-up, revisit if real entropy
+    is ever needed (e.g. seed from jitter between the many clock domains).
+
+23. **monitor_top.v's `(* keep_hierarchy *)` survives every flatten and
+    breaks nextpnr timing.** The Verilog serial monitor (module name
+    `uart_monitor`) carries a keep_hierarchy attribute, so `flatten` and
+    `synth_xilinx -flatten` both leave it (and its nested `microcode`
+    module) as a hierarchical island. nextpnr-xilinx silently treats the
+    instance as an untimed blackbox → "timing analysis failed" with
+    baffling loop-ish messages pointing at the nets on its boundary
+    (rounds 3-4 red herring after the real loops were fixed). Fix in flow:
+    `setattr -mod -unset keep_hierarchy; setattr -unset keep_hierarchy;
+    flatten;` after synth. (nextpnr could error loudly on non-primitive
+    cell instances instead.)
+
+24. **Undriven 'x' bits also kill nextpnr's timing walker with the same
+    error.** monitor_top.v declares `key_scancode`/`key_scancode_toggle` as
+    output regs but never assigns them (unimplemented feature); yosys emits
+    'x' constants, and any LUT input tied to 'x' leaves the timing-budget
+    BFS unable to complete → same "timing analysis failed" message as a real
+    loop. Vivado ties undriven regs off silently. Fix in flow: `setundef
+    -zero` after flatten. Lesson for debugging this error class: check the
+    "remaining fanin" LUT's input bits in the JSON — 'x' bit = undriven,
+    named bit = trace the driver (blackbox/hierarchy island), only loops of
+    actual LUTs are real combinational cycles.
+
+25. **No XADC bel in the openXC7 chipdb** — placement fails on
+    `fpgatemp0.xadc_inst` ("no Bels remaining of type 'XADC'"). fpgatemp is
+    just the die-temperature readout (hypervisor register). Stubbed with a
+    constant ~40degC reading (`openxc7/fpgatemp_stub.vhdl`, swapped in
+    vhdl.lst). Note the round-6 milestone though: timing analysis PASSED and
+    constraint-based placement ran (214 cells) — the XDC parses and IO/clock
+    placement works.
+
+26. **HeAP analytical placer hangs (or is pathologically slow) on the full
+    core**: after "Running main analytical placer" it produced zero output
+    for 3.7 h of pegged single-core CPU (memory stable), on ~120k cells
+    with 93% BRAM occupancy. Suspect legalization thrash on the nearly-full
+    BRAM columns. Killed; retrying with `--placer sa` (streams progress, so
+    slow vs stuck is at least observable). Vivado reference point for the
+    same design: complete synth+P&R ≈ 15 min.
+
+27. **SA placer baseline: fails chain legalization after 2.8 h.** Full-fat
+    core (135,448 packed cells), `--placer sa`: initial placement 61 min,
+    annealing 165 iterations (~36 s/iter) converging 21.3M → 20.8M wirelen,
+    then "Legalising relative constraints... ERROR: failed to place chain".
+    The chains are NOT the problem: longest is 22 CARRY4 (~22 slices), all
+    1,262 chains trivially column-sized. Contributing factor: nextpnr packs
+    50,083 LUT1 bels vs ~7.7k LUT1+INV in the netlist — it materializes
+    ~42k route-through LUT1s (suspect: MUXCY DI/AX legs, where Vivado uses
+    the O5 half-LUT instead), inflating fracturable-LUT utilization from
+    ~55% to ~77%. At that pressure the SA legalizer can't slot a 22-high
+    chain. VERDICT for the recon: the unmodified core does not place with
+    either fork placer (HeAP hangs ≥3.7 h silent, SA fails legalization).
+    Next: carve tier-1 peripherals + tighter synthesis, and the himbaechel
+    comparison (task #8).
+
+28. **Root cause of the chain-legalization failures: name-order legalization
+    + tile poisoning.** In nextpnr common/place_common.cc,
+    `legalise_constraints()` walks chains in cell-name order; each legalised
+    chain is locked STRENGTH_STRONG (`lockdown_chain`), and `valid_loc_for()`
+    rejects ANY tile containing a strong cell. So hundreds of short carry
+    chains lock first and fragment the SLICE columns, and the six 22-tile
+    math-unit chains (88-bit adders) that sort late find no clean column —
+    even at ~50% utilisation (carved netlist, 62,122 cells, failed identically
+    to the 135k full-fat one). Fix applied to the local fork: legalise chains
+    longest-first (stable sort roots by recursive chain size) — standard
+    bin-packing order; short chains still fit the gaps afterwards.
+    Strong upstream candidate for openXC7 (and the same pattern exists in
+    upstream nextpnr's placer1 lineage).
+
+29. **Carve results** (9 stubs: multisid, audio_complex, opl2+12 helper .v,
+    ethernet, buffereduart, iec_serial, touch, mouse_input pass-through,
+    visual_keyboard pass-through, rain pass-through; plus -abc9): packed
+    cells 135,448 → 62,122. All fastio-facing stubs idle at 'Z' (shared
+    tristate bus — a constant-0 stub would fight the bus after tribuf
+    conversion; multisid nearly shipped that way).
+
+## nextpnr
+
+(chipdb at `<work>/openxc7/nextpnr-xilinx/chipdb/xc7a100tfgg676-1.bin`;
+`--freq 40 --timing-allow-fail`; NEXTPNR_EXTRA="--placer sa" for the SA placer)
+
+## Himbaechel evaluation (pivot 2026-07-27)
+
+Context: community intel (mega65+nextpnr insider) — the openXC7 nextpnr-xilinx
+fork is a dead end; upstream nextpnr's himbaechel xilinx uarch is the living
+codebase and has already run simplified mega65-cores. Pivot ladder: blinky →
+MMCM → HDMI → carved mega65. Tree: `<work>/openxc7/
+nextpnr-himbaechel` (upstream YosysHQ/nextpnr master).
+
+H1. **Build**: `cmake -B build -DARCH=himbaechel -DHIMBAECHEL_UARCH=xilinx
+    -DHIMBAECHEL_PRJXRAY_DB=<db> -DHIMBAECHEL_XILINX_DEVICES=xc7a100t`.
+    The build generates `chipdb-xc7a100t.bin` itself (gen/xilinx_gen.py →
+    bbasm). IMPORTANT: point the prjxray db at the fork-tree checkout
+    `nextpnr-xilinx/xilinx/external/prjxray-db` (commit 381966a) — the
+    installed prjxray-db-openxc7 r264 lacks OSERDES W10/W14, needed for
+    HDMI (known from the HDMI debugging).
+
+H2. **Rung 1, plain blinky: works end-to-end, HARDWARE-CONFIRMED**
+    (2026-07-27). `synth_xilinx` → `nextpnr-himbaechel --device
+    xc7a100tfgg676-1 -o xdc=... -o fasm=... --router router2` → fasm2frames
+    → xc7frames2bit → openFPGALoader. Artifacts in
+    `<work>/openxc7/himbaechel-wukong/blinky/`.
+
+H3. **Himbaechel inherited the fork's MMCM loop-filter bug** (shared
+    write_mmcm lineage): filter word written to FILTREG1_RESERVED, TABLE
+    hardcoded 0x3d4, POWER_REG 0xffff — the exact non-locking configuration
+    root-caused in the wukong MMCM saga. Ported the hardware-validated fix
+    to `himbaechel/uarch/xilinx/fasm.cc`: TABLE = filter_lookup[M-1],
+    FILTREG1_RESERVED = 0x8, POWER_REG = 0x100 integer / 0x9900 fractional.
+    After the patch the emitted fasm is bit-identical to the known-good
+    fork build (TABLE/FILTREG/POWER/LKTABLE all match). Rung 2
+    HARDWARE-CONFIRMED 2026-07-27 (LEDs blink = MMCM locks).
+    → upstream PR candidate (YosysHQ/nextpnr).
+
+H4. **Himbaechel inherited the OUT_DIFF-on-TMDS_33 bug too** (fork PR 1):
+    no `is_tmds33` guard before `write_bit("OUT_DIFF")` — hardware-proven
+    to disable the TMDS driver ("no transmitter present"). Guard ported to
+    himbaechel fasm.cc. → upstream PR candidate.
+
+H5. **Chipdb gap: MMCM CLKOUTxB pins have no wire mapping.** wukong-hdmi
+    routes (see H6) but router1's legality check errors "No wire found for
+    port CLKOUT1B" — GHDL emits nets for VHDL `open` ports, and the
+    B-outputs (CLKOUT0B/1B/2B/3B) have no bel-pin→wire entries in the
+    generated chipdb. Workaround: strip dangling B-output connections from
+    the JSON. Real fix: chipdb generator/meta.
+
+H7. **Rung 3, wukong-hdmi: HARDWARE-CONFIRMED 2026-07-27** — full 640x480
+    DVI test card (all colour bars), LED0 solid (MMCM lock), LED1 flashing.
+    Routed Fmax 33.45 MHz @ 25 required. Crucially: NO matched-track
+    routeClock hack needed — himbaechel's clock router + real OSERDES
+    timing handle CLK/CLKDIV alignment on their own (the fork needed a
+    custom BFS restriction for this). Required the H3+H4 ported fixes and
+    the H5 dangling-CLKOUTxB workaround.
+
+H8. **mega65-on-himbaechel netlist/XDC adaptations**: (a) XDC parser is
+    stricter than the fork's — no `set_property -dict {...}` (expanded to
+    plain pairs by script), no `get_cells`/`get_iobanks` targets (dead DDR3
+    LOCs commented), `create_generated_clock`/`set_false_path` ignored with
+    warnings (STA consequence: derived clocks unconstrained — revisit);
+    (b) chipdb lacks ICAPE2 (fork had it) — mega65's reconfig block uses it
+    write-only for core switching, output unread → cell deleted from the
+    JSON (core switching disabled for bring-up); (c) same dangling
+    MMCM/PLL output strip as H5 (36 connections).
+
+H9. **mega65-on-himbaechel blocker (IN PROGRESS): SRL+FF clusters fail
+    validity at every anchor on the chip.** Static placer converges
+    beautifully (overlap COMB 9.9%/FF 1.7%/RAM 0%/DSP 0% in ~27 min;
+    the BRAM legalise marathon was our bel_area[RAMB36]=0x0 fix away from
+    fast). But strict legalisation stalls forever on an SRL16E-derived
+    cell ('$auto$ff.cc:337:slice$239129', is_srl=1 in=6, clustered with
+    its FF at constr_z=+2). Custom stall-probe instrumentation (added to
+    placer_static.cc + explain-threading through the uarch validity code)
+    shows: getClusterPlacement struct-fail=0, validity-fail=6437, VALID=0
+    across a whole-chip anchor sweep — structurally placeable everywhere,
+    validity-rejected everywhere, including SLICEM anchors where a lone
+    SRL should be legal (minimal single-SRL16E design places fine).
+    Also: the inner search loop in legalise_placement_strict has NO
+    termination for a never-valid cell (only exit needs >=1 valid
+    candidate; safety valve counts queue pops, not inner iterations) —
+    that's the true mechanism of the "silent hang" failure mode, and
+    explains the fork-HeAP hang symptom class too. Upstream-worthy on its
+    own.
+    RESOLVED — root cause was a PACKER bug: `pack_lutffs` (himbaechel
+    xilinx uarch pack.cc) has a clock/control-set compatibility check
+    (`can_add_ff_to_cluster`) on the "LUT already clustered" branch, but
+    the fresh-LUT branch pairs LUT+FF UNCONDITIONALLY. For an SRL/LUTRAM
+    driver the slice write clock is the slice CLK, which the paired FF
+    must share — the mega65 netlist had an SRL16E (CLK=net A) clustered
+    with an FDRE (C=net B), provably different nets in the JSON, so the
+    validity check (FF-clk-vs-wclk, xilinx_place.cc:342) correctly
+    rejected every bel on the chip. Fix: in the fresh-LUT branch, skip
+    pairing when the LUT has a CLK port and the FF's CK net or CLK
+    polarity differs. Diagnosed via three rounds of custom stall-probe
+    instrumentation (struct/avail/validity classification over whole-chip
+    anchor sweeps + explain-threading + tile-type tags).
+    THREE upstream PR candidates from this one hunt:
+    (a) pack_lutffs clock check (the bug fix),
+    (b) stall detection in placer_static's strict legaliser (turn the
+        infinite loop into a diagnostic error),
+    (c) bel_area[RAMB36E1] 0x0 → 1x6 (BRAM density modeling; cut BRAM
+        legalisation from ~40 min of rip-up cycling to fast convergence).
+
+H10. **SRLC32E Q31 cascade unimplemented** (`// FIXME: Q31 support` in
+    pack.cc; the fork had the same gap) — router setup dies "No wire found
+    for port Q31". mega65 had exactly one Q31 user, a fixed 32-deep delay
+    with the addressed Q output dangling — netlist workaround: tie A=31
+    and move Q31's load to Q (bit-identical function). Proper fix needs
+    cascade clustering (MC31 only reaches the next LUT in-slice).
+
+H11. **Placement checkpointing (user idea) — upstream FR material.**
+    `--write placed.json` does save NEXTPNR_BEL per cell, but reloading
+    that json into himbaechel-xilinx re-runs the pack stage on already-
+    packed cells and dies ("Unexpected IOBUF BEL"), plus `-o xdc=` on
+    reload double-applies LOC/IOSTANDARD ("found multiple properties").
+    Repro: 7s HDMI design, run with --write, reload output. FR ask:
+    pack idempotency on reload, or --no-pack/--no-place resume flags, or
+    a real checkpoint format. Would have saved ~6×35 min in this session's
+    debug loop alone.
+
+H12. **BRAM cascade placement + router VCC self-conflict (the last two
+    routing blockers).**
+    (a) Cascaded RAMB36 pairs (48 in shadowram) had no placement
+    relationship; CASCADEOUT→CASCADEIN are dedicated adjacent-site wires →
+    "Failed to route arc". Fixed: pack_bram clusters each pair, and a new
+    XilinxImpl::getClusterPlacement override places the partner via a
+    precomputed next-RAMB36-in-column map (bel z indices are NOT uniform
+    across BRAM tiles — at (x,y+5,z=1) you may find a FIFO18E1_RDCLKINV —
+    so BaseArch's fixed-offset cluster placement cannot express this;
+    also: grid Y increases downwards, cascade partner is at SMALLER y, and
+    column spacing alternates 5/6 at clock-region rows).
+    (b) Router2 then livelocked at exactly 6 overused wires for 3000+
+    iterations (no stall detection — same unbounded-fixed-point defect
+    class as the legalizer). Custom periodic overused-wire diagnostics
+    showed all 6 wires used twice by $PACKER_VCC_NET with no arch-bound
+    net: three stacked-SRL 5LUT/6LUT pairs share physical input pins, and
+    both cells' packer-added A1→VCC ties create two same-net sinks on one
+    wire — reconvergent same-net arcs = permanent self-conflict.
+    fixup_placement's LUT-connectivity dedupe explicitly skipped
+    memory/SRL pairs. Fixed: drop the 5LUT's duplicate tie when the 6LUT
+    connects the same net to the same shared pin.
+    Both upstream PR candidates; ditto the router2 periodic overuse
+    diagnostics themselves.
+
+H13. **ROOT-CAUSED (2026-07-28): router2 constant-net ripup is a no-op —
+    upstream bug in commit fe528400.** The livelock at 6 wires was NOT a
+    WireId alias. Diagnostic history, in order:
+    - Alias-scan (enumerate ALL per-net entries resolving to the
+      conflicted flat wire index) disproved the alias theory and exposed
+      the invisible second holder: every conflicted wire is held by BOTH
+      $PACKER_VCC_NET and $PACKER_GND_NET (the original one-holder print
+      sat in the first-net-seen branch of update_congestion, so the
+      partner could never appear). VCC enters the INT IMUX via its
+      VCC_WIRE tie pseudo-pip, GND via GFAN1; both continue into the same
+      CLB LUT input (CLBLM_M_A1 / CLBLL_LL_B1) as a route-through.
+    - Sink-naming pass: NO arc of either net terminates on these wires
+      (they're intermediate route-through hops), and refcount == iteration
+      number exactly (50 at iter 50, 5550 at iter 5550) → every re-route
+      re-binds the same path without any matching unbind.
+    - Root cause, common/route/router2.cc ripup_arc: upstream fe528400
+      ("archapi: Add new API for global constant routing", the gowin
+      const-network feature) added to the unbind-walk condition
+      `net->constant_value == IdString() || getWireConstantValue(cursor)
+      == net->constant_value`. For a constant net this keeps walking only
+      WHILE standing on const-valued wires — but the walk starts at the
+      sink, on general routing, so it terminates before unbinding a
+      single wire. Every ripup_arc on a constant net is a silent no-op:
+      congestion on contested taps can never resolve, and refcounts leak
+      +1 per iteration. The intended semantics (mirroring the bind side,
+      which roots each const arc at a "tap" wire bound with a null pip —
+      route_arc's const_mode midpoint bind, and bind_and_check's
+      const-value break) is: walk from the sink unbinding until the
+      route-tree root (entry with pip == PipId()), which is src for
+      normal nets and the tap for const nets.
+    - FIX (in tree, upstream PR candidate): ripup_arc loop becomes
+      `while (cursor != src) { pip = entry.first; unbind; if (pip ==
+      PipId()) break; cursor = getPipSrcWire(pip); }`. This unbinds the
+      tap too, balancing the per-arc midpoint bind.
+    Affects EVERY himbaechel arch using constant routing (xilinx, gowin):
+    any design where a const-net arc ever needs rerouting can livelock.
+    Upstream: this + stall-detection is a meaty router2 bug report; the
+    ripup fix is the highest-value PR candidate in the tree.
+    VERIFIED 2026-07-28 (pnr_fix.log): routing converged to 0 overused in
+    30 iterations (previously livelocked at 5600+). STA reports cpuclock
+    38.56 MHz vs 40.50 MHz target (5% miss, logged as the run's 1 error)
+    but the flow completed and wrote the fasm. fasm2frames (fork-tree
+    prjxray db) + xc7frames2bit produced container.bit (3.8 MB) and it
+    loads on the Wukong (DONE high) — the first mega65-core bitstream
+    through a fully open toolchain. Behavior on hardware TBD.
+
+H6. **Router2 is dramatically faster than the fork's router**: full
+    wukong-hdmi routed to zero overuse in 14 iterations / 3.96 s (the fork
+    took minutes on the same design). STA also actually times MMCM-derived
+    clocks (the fork's fell to TMG_IGNORE).
+
+H14. **A/B: the fixup shared-pin dedupes (SRL + general) are OBSOLETE.**
+    With the H13 ripup fix in place, reverting both dedupe hacks still
+    routes to 0 overused (50k→51→2→0 in ~25 iters) — they were symptom
+    patches for the ripup bug (the "VCC self-conflicts" were leaked stale
+    bindings, not genuine double-sinks). Bonus: the no-dedupe build's
+    cpuclock came in at 40.44 MHz vs 40.50 target (0.15% miss vs 5%).
+    Do NOT carry these patches upstream.
+
+H15. **Hardware bring-up debugging (2026-07-28, serial monitor at 2Mbaud
+    on uart_txd=E3/rsrx=F3).** First boot: HDMI test-card-perfect garbage
+    screen ("random characters"). Root-cause trail, in order:
+    - BRAM INIT propagation confirmed good: 7,197 nonzero INIT lines /126
+      BRAM tiles in the fasm; hyppo ROM verified byte-perfect over the
+      CPU bus (JMP table at $FFF8000 matches source hyppo.vhdl exactly).
+    - The MEGA65 serial monitor WORKS under openXC7 (banner, r/m/s/f/b/t/g
+      commands) — an excellent debug platform for bring-up.
+    - CPU per-instruction execution is CORRECT: single-stepped ~60
+      instructions of real hyppo boot ($8100 → $A59E → JSR $A517 → audio
+      mixer init loop) with every opcode, branch, JSR/RTS and I/O write
+      matching the ROM disassembly. Hardware breakpoints work (bA59E).
+    - At FULL SPEED the CPU derails within ~10^2-10^3 instructions. The
+      hypervisor stack (in hyppo BRAM, write-tested OK) preserved the
+      evidence: first JSR frame correct, then frames pointing into low
+      memory. Crash attractor PC=$B5B5 where the pending RTS return was
+      $A5B5 — and EVERY bad PC ever observed is a doubled byte (B5B5,
+      B7B9-adjacent wanders, reset-time "vector"). Signature: 16-bit
+      values assembled from two sequential 8-bit reads get one byte in
+      both halves, ONLY during back-to-back (pipelined) accesses.
+      Stepped execution (quiescent pipeline between instructions) never
+      fails. Candidates: marginal cpuclock path that STA under-reports,
+      or a miscompiled fetch/read-overlap handshake in gs4510.
+    - The monitor's own memory-WRITE engine shows a sibling fault:
+      s-command bytes land duplicated (each odd-indexed byte written
+      twice) into chipram; single-byte writes to hyppo BRAM land clean —
+      region-dependent, deterministic, reads always perfect. Monitor
+      runs on cpuclock/uartclock=cpuclock: plausibly the same root cause.
+      (Also on the suspect list: our monitor_mem.v blocking→non-blocking
+      conversion changed read-during-write from write-first to read-first
+      for the monitor CPU's firmware RAM — to be A/B'd separately.)
+    - Red herring for the record: garbage RAM reads as $13 = BPL rel16 on
+      the 4510, so "wild branch targets" in the trace were CORRECT
+      execution of 16-bit branches with offset $1313. The isolated branch
+      sign-extension expression (gs4510.vhdl:7635) synthesizes correctly
+      through ghdl+yosys (leaf repro eval-verified).
+    - Discrimination experiment: CLKOUT4_DIVIDE 40→50 patched directly in
+      container.json (netlist-level PLL param edit, no resynthesis) →
+      cpuclock 32.4 MHz (STA PASS, 25% margin), video clocks untouched.
+      NB: uartclock=cpuclock, so the monitor baud scales to 1.6Mbaud.
+      VERDICT (container3.bit): failure IDENTICAL at 32.4 MHz — same
+      doubled-byte PCs, same BRK-wander, monitor alive at 1.6Mbaud
+      (proving the clock change took). TIMING EXONERATED. The fault is a
+      deterministic logic miscompile (ghdl+yosys) in gs4510's memory-read
+      pipeline, exercised only by back-to-back accesses (full-speed
+      execution), never by stepped execution. Interesting asymmetry: JMP
+      $nnnn 16-bit operand fetch works at speed, RTS's two stack pops
+      byte-double — suspicion falls on the stack-pop state sequencing /
+      memory_read_value latch timing in the synthesized netlist.
+      ROOT CAUSE FOUND (user's hunch: "we patched other VHDL — factor?"):
+      NOT a toolchain miscompile — OUR OWN async→sync read conversion on
+      hyppo.vhdl. hyppo/charrom/colourram/shadowram are GENERATED,
+      GITIGNORED files, so the git-diff patch audit missed them. The
+      original hyppo read (still present, commented out) is COMBINATIONAL
+      (`data_o <= ram(address)` outside the clocked block, 'Z' when
+      deselected); upstream mempacker.c emits the same async template, so
+      Vivado builds give gs4510 same-cycle hyppo data (distributed RAM).
+      Our registered-read BRAM conversion delivers data one cycle late:
+      pipelined back-to-back accesses latch the PREVIOUS byte (doubled
+      bytes, corrupt RTS pops/vectors); stepped execution parks the
+      address long enough to mask it; frequency-independent. gs4510
+      already feeds hyppo_address_next (its shadowram-style early
+      address), so the sync read is one cycle beyond spec regardless.
+      Shadowram itself is safe (upstream is sync BRAM by design, 384KB).
+      LESSON (general): converting an async-read memory to sync-read for
+      BRAM inference changes CPU-visible latency — audit every such
+      conversion against the consumer's sampling, and remember generated
+      files are invisible to git-based patch audits.
+      Fix options: (a) add one hyppo read wait state in gs4510;
+      (b) clock the hyppo BRAM on falling edge (half-cycle recovery,
+      needs toolchain support for BRAM clock inversion); (c) faithful
+      distributed RAM (~2k LUTs, long combinational path into the CPU).
+      The netlist-sim rig remains the right tool to VERIFY any fix and
+      would have caught this (source-sim of patched VHDL vs original).
+
+H16. **himbaechel: BUFG output cannot route to fabric LUT inputs.**
+    After the async-hyppo resynthesis shifted placement, routing died on
+    `Failed to route arc of net 'machine0.phi_1mhz', BUFGCTRL_X0Y5.O ->
+    SLICE.A1` — deterministic across seeds (two different sink positions,
+    same failure), so a routing-graph gap, not congestion: the global
+    clock network exit to ordinary LUT-input IMUXes appears unmodelled
+    (clock-pin sinks of the same net routed fine; route_clocks falls back
+    to router2 which then can't reach the LUT input either). The MEGA65
+    phi_1/2/3MHz ticks are BUFG-buffered slow signals with both FF-clock
+    and LUT-input sinks, which trips this. WORKAROUND (fixup_json.py
+    --bypass-phi-bufg): delete the three phi BUFG cells and rewire their
+    readers to the BUFG inputs — fabric routing; skew harmless at 1-3MHz
+    (caveat: any FF genuinely clocked by phi now has fabric clock skew —
+    acceptable for bring-up). Upstream: candidate himbaechel issue with
+    the BUFGCTRL.O->IMUX repro. Vivado 2023.2 reference route of the same
+    construct (BUFG->LUT input, xc7a100tfgg676-2, user's suggestion):
+      CLK_BUFG_BUFGCTRL0_O -> CLK_BUFG_CK_GCLK0 -> REBUF x3 ->
+      CLK_HROW_CK_MUX_OUT_L0 -> CLK_HROW_CK_HCLK_OUT_L0 ->
+      CLK_HROW_CK_BUFHCLK_L0 -> HCLK_LEAF_CLK_B_BOT0 -> GCLK_B0_WEST ->
+      GFAN1 -> IMUX_L4 -> CLBLL_LL_A6
+    i.e. the fabric exit is GCLK_B -> GFAN -> IMUX. GFAN->IMUX pips are
+    proven present in the himbaechel graph (the GND const net uses them)
+    and gen/filters.py include_pip does NOT drop GCLK_B->GFAN, so the
+    blockage is likely routing policy (clock pre-routing/reservations or
+    wire classification), not the chipdb. Repro testcase saved:
+    scratchpad bufg2lut/{top.v,run.tcl}.
+
+H17. **UPSTREAM BUG (one character): himbaechel drops RAM64M/RAM32M
+    initialisation.** After the async-hyppo build, hyppo read all zeros
+    on hardware despite the fasm containing the LUTRAM cells (RAM modes +
+    INIT features present, but every DRAM INIT[63:0] = 0). Leaf repro
+    (himbaechel-wukong/lutramtest: one RAM64M with INIT_A-D on LEDs)
+    reproduced it in a 4-cell design. NOTE: the first leaf attempt used
+    WE=0 and yosys constant-folded the RAM into plain logic LUTs — a
+    LUTRAM leaf test needs a live write port. Diagnostic print in
+    get_lut_init showed a perfect pin permutation but init already zero →
+    the loss is before fasm. Root cause pack_dram.cc RAM64M/RAM32M
+    split: `ctx->idf("INIT%c", 'A'+i)` builds "INITA" but the UNISIM
+    parameter is "INIT_A" — the count() never matches and INIT silently
+    never transfers to the split RAMD64E/RAMD32 cells. Fix: "INIT_%c"
+    (both branches). Verified in the leaf test (all four INITs now reach
+    the fasm). Affects EVERY himbaechel-xilinx design with initialised
+    multi-bit LUTRAM. Clean upstream PR with the lutramtest repro.
+    SECOND LAYER: fixing the name ACTIVATED dead code in the RAM32M
+    branch that then crashed post-routing (`Assertion failure: str[i] ==
+    S0 || ...` property.h:62): it pushed `as_bits()` vector<bool> bytes
+    (0x00/0x01) into a string for Property::from_string — Property's
+    canonical form wants '0'/'1' chars. Fixed by de-interleaving the
+    canonical `.str` directly and calling update_intval(). Both fixes
+    belong in the same upstream PR; the mega65 (61x RAM32M + 816x RAM64M)
+    is the stress test, lutramtest the minimal repro (extend it with a
+    RAM32M for the PR).
+
+H18. **(pending confirmation) himbaechel STA appears optimistic on the
+    async LUTRAM read path.** With hyppo as distributed RAM (combinational
+    read through RAMD64E O6 + F7/F8 mux trees into the CPU), STA reports
+    cpuclock 35.95 MHz PASS at 32.40 — yet on silicon a monitor-patched
+    JSR $8200/RTS/JMP-self micro-test at $8100 runs PERFECTLY when
+    single-stepped and falls through the JMP at full speed (CPU fetches
+    stale/garbled bytes). Same bitstream, same data verified byte-perfect
+    via monitor reads. Everything points at the LUTRAM fetch path being
+    dynamically marginal with the timing model under-reporting it.
+    Discrimination experiment: v8 build with CLKOUT4_DIVIDE 81 →
+    cpuclock 20.0 MHz (huge real margin). Boots → model gap confirmed
+    (upstream: check RAMD64E/MUXF7/MUXF8 cell delays in the xilinx uarch
+    timing data); still fails → something nastier in the DRAM packing.
+    NB monitor baud scales with cpuclock: 2M x 20/40.5 ≈ 988k.
+
+H19. **20 MHz build (container8.bit): CONFIRMED H18 + boot goes DEEP —
+    new blocker is the expansion-bus stub.** At cpuclock 20.0 MHz the
+    machine transformed: full-speed execution works (JSR/RTS fine), the
+    screen dropped and RETURNED (hyppo video mode switch), and the CPU
+    ended in a stable state at PC=$DE04 (expansion/cartridge IO region,
+    IO=FF) — no BRK-wander. So H18 confirmed: the async-LUTRAM fetch path
+    fails somewhere between 20 and 32.4 MHz real, while STA claims
+    35.95 MHz — himbaechel's RAMD64E/MUXF7/F8 timing model is optimistic
+    by >75%. Upstream: check DRAM cell delays in the xilinx uarch.
+    NEW BLOCKER: monitor memory dumps return "Read timeout" — the gs4510
+    monitor port starves because the CPU is stuck mid-access. REFINED
+    after liveness sampling (5x 'r' over ~8 s: register state bit-for-bit
+    frozen, PC=$DE04, In=05 05): NOT the DDR3 stub (it acks and asserts
+    calib_complete; sdram wrapper has a go-non-busy hack). The CPU had
+    been EXECUTING timeout-debug bytes ($05 = slow_devices' "stuck in
+    CartridgePortRequest" marker) fetched from cartridge space, then
+    hard-wedged in the slow-bus TOGGLE handshake: CartridgePortRequest/
+    AcceptWait wait for accept/read strobes from
+    expansion_port_controller with no timeout (the retry code upstream is
+    commented out: "Don't retry, as this can result in an infinite
+    loop"), and a toggle protocol that desyncs once is wedged forever.
+    Note expansion_port_controller makes its own phi2 from pixelclock, so
+    the phi-BUFG bypass is NOT implicated. FIX APPLIED (slow_devices.
+    vhdl): CartridgePortRequest returns $FF instantly on this cartless
+    board, as an empty bus would read; hyppo's cartridge probe then finds
+    no signature and boots on. Red vertical pixel stripe on the left of
+    the display: unexplained, catalogue later (VIC state from mid-boot
+    config, or a display-path artifact).
+
+H20. **`setundef -zero` turned 'Z'-tied active-low inputs into asserted
+    signals — a phantom Ultimax cartridge with stuck NMI/IRQ/DMA.** After
+    the cartridge-port instant-$FF fix, the CPU still wedged at $DE04,
+    but now fetching $FF — and $0777DE04 is a 28-bit EXPANSION-space
+    address: the CPU was trying to EXECUTE from cartridge ROM. Cause:
+    wukong.vhdl ties the nonexistent cartridge connector's inputs to
+    literal 'Z' (cart_exrom, cart_game, cart_nmi, cart_irq, cart_dma,
+    cart_d_in). Our post-synthesis `setundef -zero` resolves 'Z' to '0'
+    — which for these ACTIVE-LOW lines means: EXROM+GAME asserted
+    (Ultimax cartridge present → machine maps and jumps into ghost
+    cartridge ROM) and NMI/IRQ/DMA permanently asserted. Fix: tie all of
+    them to '1' (and cart_d_in to all-ones = empty bus) in wukong.vhdl.
+    LESSON (general, for the port catalogue): with `setundef -zero` in
+    the flow, EVERY literal 'Z' on an input port must be audited for
+    polarity — 'Z' + zero-fill silently asserts active-low signals.
+    (Also recataloged: the "0777" prefix the monitor shows on resolved
+    addresses all day is consistent with real 28-bit addresses only for
+    this expansion-space case; elsewhere it remains a display artifact.)
+
+H21. **Second slow-bus wedge: attic-RAM reads hang in
+    ExpansionRAMReadWait.** After exorcising the phantom cartridge (H20),
+    the CPU still hard-wedged at $DE04 (In=FF) — now OUTSIDE hypervisor
+    mode (SP=$01F8, B=$00): hyppo completed/abandoned its boot and
+    dropped to C64 mode, wandered through $FF-space, and stalled on a
+    read that routes to the expansion (attic) RAM. ExpansionRAMReadWait
+    is the only remaining infinite-wait state: its ready check compares
+    the DATA READY TOGGLE AS A LEVEL (`= '1'`; proper != last-toggle
+    code and the timeout/retry are commented out upstream in the user's
+    UberDDR3 integration commit) — with the dead DDR3 stub the toggle
+    never lands in the right phase. Even monitor single-step cannot
+    advance a CPU wedged mid-bus-cycle (step can't finish an instruction
+    whose memory access never completes) — useful diagnostic signature
+    to distinguish bus wedges from logic crashes. FIX: keep
+    expansionram_eternally_busy='1' (attic is a stub anyway) so all
+    attic accesses take the existing instant dummy-response path.
+
+H22. **OPEN (end of 2026-07-28): the $DE04 wedge survives both slow-bus
+    fixes — prime suspect is C64-mode 1MHz pacing via the bypassed phi
+    ticks.** v10 (cartridge $FF + exrom/game/nmi/irq/dma tied) and v11
+    (attic eternally busy) show a BIT-IDENTICAL wedge to v9: PC=$DE04,
+    A=$B9 Y=$FF SP=$01F8 B=$00 (non-hypervisor), In=FF FF FF, frozen
+    even under single-step, monitor memory dumps time out, uS column
+    frozen at 17 (it varies on a healthy machine). Since the patched
+    paths changed nothing, the wedge is likely NOT a slow-bus wait but
+    CPU instruction PACING: on hypervisor exit the machine drops to 1MHz
+    C64 speed, which paces instructions on phi_1mhz ticks — and every
+    build that gets this far carries the phi-BUFG bypass (H16). If tick
+    delivery broke (bypass rewire, or tick generation itself), the CPU
+    waits forever for the next phi edge: matches every symptom including
+    steppability-loss. TOMORROW: read pixel_driver's phi tick generation
+    + gs4510's phi_internal pacing; verify the bypass rewire preserved
+    the tick nets; consider forcing full-speed mode on hypervisor exit
+    for bring-up (or fixing H16 properly so the BUFGs can stay).
+    STATE: hyppo boots completely through its hypervisor phase at 20 MHz
+    and hands off to C64 mode. The wedge is at the handoff. An SD card
+    with MEGA65 system files will be needed for anything beyond the
+    C64-mode drop (user to confirm card presence).
+
+H23. **2026-07-29: H22's phi-pacing hypothesis REFUTED on hardware — the
+    $DE04 wedge is a hard MEMORY-BUS wedge (undecoded-address fetch with
+    no bus timeout), NOT phi tick starvation.** Reflashed container11.bit
+    (20 MHz) on a fresh session; wedge reproduces bit-identically
+    (PC=$DE04 A=B9 X=0F Y=FF Z=3F SP=01F8 In=FFFFFF uS frozen@17,
+    resolved long addr shown as $0777DE04). DECISIVE TEST: the serial
+    monitor still answers `r` (register latches read fine) but EVERY `m`
+    memory dump returns only the address header `:0000xxxx:` with NO data
+    bytes — even chip RAM `m0002`. So the shared memory-access state
+    machine is stuck mid-cycle and no monitor access can complete.
+    A phi-pause CANNOT do this: monitor mem access sets
+    monitor_mem_attention_request_drive='1', which bypasses the phi
+    pacing gate (gs4510.vhdl:4766 `cpuspeed_internal /= x"40" and
+    monitor_mem_attention_request_drive='0'`). Reg-read-OK + all-mem-read-
+    hang is the signature of a bus wedge, not instruction pacing.
+    Also verified STATICALLY that the phi bypass is sound: fixup_json.py
+    --bypass-phi-bufg rewires phi_Nmhz_out readers to the BUFG *input*
+    net (phi_Nmhz_ubuf, the same source register in pixel_driver.vhdl:
+    814), preserving the strobe; and gs4510 consumes phi_1/2/3mhz only as
+    cpuclock-SAMPLED DATA (phi_internal <= phi_1mhz at 4757), never as a
+    clock. So the tick nets were never the problem. MECHANISM: the
+    ROM-less C64-mode handoff (no C64 KERNAL/BASIC loaded → code area is
+    $FF) lets the CPU wander until a fetch lands on an undecoded high
+    28-bit address ($0777DE04 / expansion-mapped $DExx region, decoded in
+    gs4510.vhdl:9159-9184 to x"7FFD"/sector-buffer depending on
+    sector_buffer_mapped). No device asserts ready for that address and
+    there is no general bus timeout, so the gs4510 memory wait hangs
+    forever → CPU frozen → monitor mem starved. ROOT BLOCKER (confirmed
+    direction): hyppo has no system ROMs to boot because the SD card path
+    has no valid MEGA65 system files. Two ways forward: (a) provide a
+    formatted SD card with MEGA65 system files so hyppo boots a real
+    system (physical, user-gated; SD wired to Wukong pins J8/L4/J6/M5 per
+    wukong.xdc:53-56); (b) add a general undecoded-bus read timeout ($FF
+    dummy response) as a bring-up robustness fix so the machine keeps
+    running past bad accesses (needs a resynthesis; also good upstream
+    hardening). NEXT: user to confirm SD card presence + MEGA65 system
+    files; decide (a) vs (b).
+    CORRECTION (see H24): the "boots through the hypervisor phase and
+    wedges at the C64-mode handoff" narrative in H22/H23 was
+    over-interpretation. The machine never legitimately reached any
+    handoff: hyppo fetches were off-by-one from the start (H24), so the
+    CPU derailed within the first instructions of hyppo and wandered as
+    shifted garbage until a fetch hit the undecoded $0777DE04 and wedged
+    the bus. The observed screen activity was derailed-execution side
+    effects, not a completed hypervisor boot. The undecoded-bus-timeout
+    robustness point stands on its own.
+
+H24. **2026-07-29 (separate session, verified here): hyppo reads were
+    OFF-BY-ONE on back-to-back accesses — the async (combinational) read
+    restored in H15 was the WRONG latency; gs4510's fastio pipeline is
+    designed around a 1-cycle registered BRAM read. hyppo.vhdl reverted
+    to the synchronous read (the original v1-v4 form).** Evidence:
+    (1) Hardware: monitor inspection showed the machine still in very
+    early hyppo with memory reads shifted — address A+1 holding the byte
+    that belongs at A. (2) Reference: the HEALTHY Vivado build's tree
+    (<work>/mega65-core-wukong, June, predates all openXC7 work)
+    carries the exact same sync patch with the async form commented out —
+    the known-good bitstream ran with 1-cycle hyppo latency. (3) Static
+    mechanism (this session's re-verification): gs4510 registers
+    hyppo_address (gs4510.vhdl:2357); on back-to-back accesses the NEXT
+    address is registered during the cycle in which the PREVIOUS read's
+    data is sampled. An async LUTRAM's data_o tracks the address change
+    combinationally, so the sample captures the next address's byte
+    (off-by-one); a registered BRAM output holds the previous byte
+    through that cycle (correct). Single-stepping inserts idle cycles
+    between accesses — which is why stepping was always flawless and why
+    H15's stepped-perfect/full-speed-broken evidence pointed the wrong
+    way. H15's claim about the upstream template was factually right
+    (mempacker.c emits `data_o <= ram(address)` OUTSIDE the clocked
+    block) but irrelevant: the working Vivado port never used that form.
+    Consequences: H15's async conversion is REVERSED (sync read is
+    correct AND infers BRAM — both problems solved at once); H18's "STA
+    optimistic on async LUTRAM path" is moot for hyppo (the LUTRAM is
+    gone; the 20 MHz down-clock is retained for the first sync rebuild
+    to change one variable at a time); H17's pack_dram INIT fixes remain
+    valid upstream bugs (lutramtest repro unaffected). Build flow now
+    recorded end-to-end in himbaechel-wukong/mega65/build.sh (yosys args
+    live in openxc7/Makefile; nextpnr/fasm2frames/xc7frames2bit args were
+    previously nowhere on disk).
+
+H25. **2026-07-29: v12 (sync hyppo, 20 MHz) still wedges instantly — but
+    differently: PC=$DE01 (was $DE04), uS=53 (was 17), A=$B9 X=$0F
+    IDENTICAL across v9-v12. A deterministic trajectory, not garbage
+    wandering. Diagnosis: corrupted RTS — SP=$01F8 with page-1 stack in
+    CHIP RAM, and $DE01 is exactly RTS-popping a bogus $DE00. Root
+    suspect found by auditing every generated memory against the healthy
+    Vivado tree: our shadowram (chip RAM, 384KB) gates its port-A read
+    with `wea /= '0'` (NO_CHANGE mode — a hack added so yosys would infer
+    dual-clock BRAM; ungated reads need READ_FIRST which yosys forbids on
+    xilinx dual-clock, HAS_CONFLICT_BUG, and falls back to 24k
+    RAM128X1D). The healthy Vivado shadowram reads UNCONDITIONALLY after
+    a shared-variable write (WRITE_FIRST): on a write cycle doa delivers
+    the just-written byte. With gs4510's posted-write pipeline sharing
+    port A, NO_CHANGE serves STALE doa whenever a write interleaves a
+    read — corrupted stack pops (this wedge) and very likely the
+    monitor's chipram-only write anomalies (byte doubling; hyppo-region
+    writes were always clean because hyppo is a separate BRAM). FIX
+    (v13): keep the NO_CHANGE-gated BRAM read for inference, add an
+    explicit registered bypass (last_dia/last_wea; doa = last_dia when
+    last_wea='1' else doa_ram) — cycle-exact match to the Vivado
+    semantics. v12 timing note: with hyppo back in BRAM, cpuclock Fmax
+    jumped to 40.74 MHz (was ~real-fail below 32.4 with async LUTRAM) —
+    more H24 corroboration; 20 MHz retained until boot is healthy.
+    SAME-CLASS DEVIATIONS catalogued but NOT yet fixed (low boot risk):
+    charrom (Vivado: ungated READ_FIRST cpu port; ours NO_CHANGE — only
+    matters for CPU read-during-charset-upload), ram32x1024/palette
+    (Vivado: WRITE_FIRST with byte enables; partial-write bypass not
+    exactly emulatable — candidate for the red-stripe hunt), sid_coeffs
+    (audio only). Revisit if symptoms persist. Wedge-at-$DExx addendum:
+    the resolved $0777DE01 confirms an undecoded-address fetch hang (H23
+    class); a general bus timeout remains a worthwhile robustness fix.
+
+H26. **2026-07-29: v13 (sync hyppo + shadowram write-first bypass) still
+    wedges — signature EXACTLY back to v9-v11 (PC=$DE04 A=$B9 X=$0F
+    Y=$FF In=FFFFFF uS=17; v12's variant DE01/Y=A0/uS=53 disappeared
+    with the shadowram fix). So the H25 stale-read was real and changed
+    the trajectory, but the terminal wedge has an independent cause. The
+    one invariant across ALL builds: a fetch from resolved $0777DExx —
+    the $07xxxxxx slow-device window — that no device acks; the H19/H21
+    patches evidently don't cover the path this address takes through
+    slow_devices. Rather than whack paths one wedge at a time, v14 adds
+    the H23-(b) robustness fix at the CPU boundary: a slow-bus WATCHDOG
+    in gs4510's accessing_slowram wait (was a bare `null` — infinite):
+    after 1024 cpuclock cycles (~51us at 20 MHz, far beyond legit slow-
+    bus latency) the access is abandoned, whatever is on
+    slow_access_rdata is consumed, and execution proceeds. Late acks
+    leave the ready-toggle desynced — acceptable while the slow bus is
+    stubs; marked as bring-up hack in gs4510.vhdl. Payoff: hard wedges
+    become observable machines — monitor memory access always completes,
+    breakpoints/tracing work, and the actual corruption trajectory can
+    finally be watched live. ALSO this session: fixup_json.py phi-BUFG
+    bypass hardened — it matched 'phi_' only against a bit's FIRST
+    net-name alias; a resynthesis promoted a $techmap gensym to primary
+    alias for phi_1mhz and the bypass silently skipped that BUFG (the
+    H16 fatal-risk one; caught because P&R treated phi_1mhz as a clock
+    again). Now matches ALL aliases. P&R note: since the v13 netlist,
+    static placement takes ~18 min (was ~4-5) — deterministic, cause
+    unknown, benign so far (routing still converges ~30 iters).
+
+H27. **2026-07-29: ROOT CAUSE OF THE $DExx DEATH SPIRAL FOUND AND FIXED —
+    hyppo's first-boot FLASH MENU launch. HYPPO NOW BOOTS CORRECTLY into
+    its SD-card wait loop.** With the H26 watchdog making the machine
+    observable, breakpoint bisection took one step: bp at reset_entry
+    ($A59E) hit cleanly with sane registers. The boot path then reaches
+    try_flash_menu/first_boot_flag_instruction ($A5EB, main.asm:604-636):
+    on FIRST boot this is `bit dont_launch_flash_menu` ($2C) which FALLS
+    THROUGH to launch_flash_menu — hyppo DMAs the flash-menu utility and
+    exits hypervisor into it. In our build that utility's storage path is
+    stubbed/carved (QSPI reconfig deleted, ICAPE2 gone), so the machine
+    jumped into garbage, wandered into the $07xxxxxx slow-bus window and
+    (pre-watchdog) hard-wedged at $DExx. On real hardware hyppo
+    self-modifies $A5EB to $4C (jmp) after first boot — our resets always
+    looked like first boot. FIX: byte $25EB of the hyppo image $2C→$4C
+    (= jmp dont_launch_flash_menu, permanently skip flash menu): tested
+    LIVE via monitor write to $FFFA5EB (hyppo BRAM writes are clean and
+    survive soft reset) — after '!' the machine boots with a PROPER
+    hypervisor state (B=$BF SP=$BEFF, first time ever) and settles in
+    sdwaitawhile ($A236) called from $A652: hyppo's normal SD-card
+    reset/retry loop, the expected SD-less behavior. Patch made permanent
+    in hyppo.vhdl (offset $25EB, context 2F AB [2C→4C] 3A A6 verified).
+    Marked bring-up: proper fix is either providing the utility image or
+    hyppo config. Monitor reads over the CPU bus are now byte-perfect
+    (H24 fix confirmed on hardware: mFFF8000 = 4C 5F 8C EA...).
+    NEXT: SD card with MEGA65 system files (MEGA65.ROM etc.) in the
+    Wukong SD slot (J8/L4/J6/M5) to boot past the SD wait; check HDMI
+    for the hyppo banner/help text (printed before the flash-menu
+    branch); then walk the boot further (charrom load, C64/C65 mode).
+
+H28. **2026-07-29: THE ENTIRE IOMAPPER FASTIO READ BUS WAS SEVERED AT
+    SYNTHESIS — one constant-'Z' driver makes yosys `flatten` collapse a
+    shared tristate bus to constant z, silently dropping ALL its real
+    drivers.** Symptom chain: with hyppo looping in sdwaitawhile and a
+    known-good (Vivado-verified) SD card inserted, every $D680-$D69F read
+    returned constant $A0; a CPU-side injected test program (results via
+    trusted chipram readback) proved the CPU itself reads $A0 from
+    $D680/$D685 — sdcardio status is unreadable, so hyppo can never see
+    the card. Netlist: machine0.iomapper0.data_o (the shared fastio read
+    bus, ~7 entities driving (others=>'Z') when deselected) was constant
+    0 with zero drivers in container.json ($A0 = residue of machine-level
+    fastio drivers). WRITES still worked — sdcardio has all its FFs
+    (2060) and pins; only readback was severed, for EVERY iomapper
+    peripheral (sdcardio, CIAs, c65uart ⇒ also no keyboard/joystick
+    reads, no CIA timers readable, etc.).
+    MECHANISM (bisected on the real netlist, then reduced to a 12-line
+    repro in scratchpad/tribus/): ghdl emits each entity's tristate as a
+    mux tree with constant-z legs; per-entity that is fine and yosys
+    `tribuf -merge -logic` correctly merges multiple such drivers into a
+    $pmux (verified: 2- and 3-driver repros with blocks/generates and
+    the exact `std_logic_vector(fastio_rdata) => data_o` conversion port
+    maps all synthesize CORRECTLY). The failure needs one extra
+    ingredient: an instance whose module's output port has const-folded
+    to UNCONDITIONAL 'Z' (a wholly-'Z' mux tree). ghdl then ties that
+    port to the constant zzzzzzzz inside the module; when `flatten`
+    inlines it, the shared outer net acquires a CONSTANT connection, and
+    yosys's connection canonicalization makes the whole net constant z —
+    the surviving real drivers (mux trees of the other entities) end up
+    driving a dead constant net; tribuf still builds the pmux but it
+    drives nothing; opt_clean deletes it; `setundef -zero` turns the z
+    into the constant 0. In VHDL semantics a permanent-'Z' driver on a
+    resolved bus is legal and contributes nothing (Vivado handles it
+    fine) — yosys flatten turns it into a bus-killer, SILENTLY.
+    Repro (tribus/drv2.vhdl + drvz.vhdl + top4.vhdl): two normal
+    conditional-'Z' drivers + one `fastio_rdata <= (others => 'Z');`
+    constant driver on one bus → post-flatten data_o = ['z'×8]. Remove
+    the constant driver → correct pmux. UPSTREAM: yosys issue (flatten
+    should either merge const-z connections like tribuf drivers or at
+    least warn); possibly also ghdl (could emit the const-z port as a
+    tribuf-shaped mux to survive).
+    Our const-z drivers (scan of the full raw container netlist for
+    output ports with all-z bits connected to real nets): framepacker0
+    (thumbnail logic carved ⇒ fastio_rdata const-z), buffered_uart0
+    (carved), multisid (SID cores carved) — all three on data_o; PLUS
+    buffered_uart0.irq (const-z ⇒ setundef would make the ACTIVE-LOW
+    uart_irq permanently asserted = IRQ storm the moment hyppo drops to
+    C64 mode — H20-class time bomb defused before it ever fired). Also
+    found, benign: c65uart0.irq dangling, touch0 sda/scl in sdcardio
+    (single-driver i2c nets, panel absent), iomapper0.pmoda 2 const-z
+    bit-lanes (unused PMOD pins). FIX (iomapper.vhdl, marked as carve
+    hacks): framepacker0/buffered_uart0 `fastio_rdata => open`, multisid
+    `data_o => open`, buffered_uart0 `irq => open` + uart_irq default
+    '1'. Verified on the iomapper front-end netlist: data_o back to real
+    bits driven by the merged tribuf/pmux; uart_irq folds to '1'.
+    Debugging pitfalls worth keeping: (a) per-entity net aliases all
+    showing 'z' post-flatten does NOT mean each entity broke — they are
+    all aliases of ONE collapsed net; (b) the raw ghdl JSON (pre-flatten)
+    is the ground truth for connectivity — the bug was invisible there
+    (all port bits real) and only materialized in `flatten`; (c) scan
+    for the hazard design-wide by listing module output ports whose bits
+    are all-'z' and checking instance connections against multi-driven
+    nets — 3 bus-killers and 1 irq bomb found in one pass.
+    HARDWARE-CONFIRMED (v15): $D680 reads $10 (sane SD status) instead of
+    the $A0 residue; hyppo sails past the SD wait, initializes the card
+    (~5s of live SD traffic at $A23C..$A2B8), LOADS MEGA65.ROM off the
+    user's card and exits hypervisor — fastio reads work.
+
+H29. **2026-07-29: EVERY WIDTH-1 RAMB36 IS MISCONFIGURED BY THE FASM
+    WRITER — chipram stores hit BYTE PAIRS (address LSB ignored, both
+    bytes of the aligned pair written). Two missing feature classes in
+    himbaechel fasm.cc; also present in the openXC7 nextpnr-xilinx fork.**
+    Symptom: v15 loaded MEGA65.ROM but every chipram byte was DOUBLED
+    (98 98 7C 7C ... at $20000; C64-mode handoff crashed into a BRK loop
+    at $0000 on vectors FA FA). Bisection: raw SD sector read into the
+    sdcardio sector buffer is CLEAN (MBR 55 AA at exactly $1FE — SPI,
+    controller, buffer, fastio readback all correct), so the corruption
+    is in the sector-buffer→chipram copy... which is a plain CPU
+    LDA/STA loop (dos.asm drfim_rr1) — then a minimal injected program
+    (STA $0500 of $77) showed 77 77: ONE 8-bit store writes TWO bytes.
+    Characterization (monitor ramp + distinct-byte writes): store to
+    addr N writes value to BOTH N&~1 and N|1 — pair-aligned aliasing,
+    write-side only in effect (content ends up pair-duplicated; reads
+    are consistent with stored content). v14 A/B: identical fault —
+    predates v15; retroactively explains v14's "$A0 from both $D685 and
+    $D680" injected-test result (indistinguishable from pair-write) and
+    means chipram was never byte-writable in any himbaechel build.
+    Hyppo survived only because its code/vars/stack live in the hyppo
+    BRAM (byte-wide RAMB36), not chipram.
+    ROOT CAUSE: yosys maps the 384KB shadowram as 8 bit-planes of
+    64K x 1 built from depth-CASCADED pairs of 32K x 1 RAMB36E1 (96
+    cells 'ram.N.M.genblk1.genblk1.lower/upper', READ/WRITE_WIDTH=1,
+    RAM_EXTENSION_A/B=LOWER/UPPER). Two fasm gaps:
+    (1) write_bram_width emits only the per-half RAMB18_Yx
+        {READ,WRITE}_WIDTH_x_1 bits. True 32K x 1 mode ALSO needs the
+        RAMB36-level BRAM36_{READ,WRITE}_WIDTH_{A,B}_1 features
+        (segbits 27_179/180/181/184). Without them the two 16K halves
+        (which interleave even/odd bit addresses in width-1 mode) both
+        respond at addr>>1: every write hits bit pair 2k/2k+1 — the
+        observed byte-pair aliasing, in every width-1 RAMB36 in the
+        design (112 tiles: 96 shadowram + 16 others e.g. VIC buffers).
+    (2) RAM_EXTENSION_A/B is NEVER emitted, so the LOWER cell of each
+        depth-cascade pair (feature RAM_EXTENSION_{A,B}_LOWER, segbits
+        27_187/188; UPPER shares the NONE default encoding) was left in
+        non-cascade mode. Masked by (1) — with (1) alone fixed, the
+        broken cascade makes shadowram fail HARDER (hyppo crashes
+        before its banner, first chipram touch), verified on hardware
+        via a hand-patched fasm (append BRAM36 width bits only:
+        fasm2frames accepts them; chipram ramp + distinct-pair writes
+        became byte-perfect — 99 A7 — but boot regressed until the
+        cascade bits also go in).
+    BOTH fixed in himbaechel fasm.cc write_bram_half (RAMB36 push
+    block appended after the half loop). The openXC7 fork
+    (nextpnr-xilinx/xilinx/fasm.cc) has the IDENTICAL gaps — likely
+    why mega65-class designs never worked there either; upstream both.
+    Debugging pitfalls: the CASCOUT_{ARD,BWR}_ACTIVE fasm features mark
+    cascade ADDRESS wire usage on ~both members (97 tiles) — NOT a
+    lower/upper discriminator; and monitor writes to $FFFxxxx go to
+    hyppo BRAM/register space, not chipram ($FFFBD00 = hyppo offset
+    $3D00 — why gBD00 injected programs execute it in hypervisor mode,
+    and why 'sFFF0540' writes vanish: that's not RAM).
+    Fallout to retest once v16 (both bits) is on hardware: clean ROM
+    load, C64/C65 handoff, HDMI output of the boot screen.
+
+H30. **2026-07-30: CASCADED BRAM PAIRS ONLY EVER ACCESS THEIR UPPER
+    32K HALF — nextpnr pack_bram TIES THE CASCADE SELECT PIN TO VCC.**
+    Symptom (v16, H29 fixed): hyppo banner + clean-looking ROM load,
+    then MEGA65-mode startup dies at `JMP ($1100)`→$2000 (blue
+    screen / BRK flood at $2020). Traced the ROM startup live:
+    ($1100)=$2000 is CORRECT — $F045 deliberately stores it, and under
+    the boot-time MAP (MAPL=$E300, block 1 → +$30000) $2000 executes
+    chipram $32000 = ROM offset $12000 (C65 BASIC entry jump table).
+    But chipram $32000 held ROM offset $1A000 — displaced +$8000.
+    Fingerprinting all 32 4K boundaries of $20000-$3FFFF: the upper
+    32K of each 64K half is correct, the lower 32K is a DUPLICATE of
+    the upper. I.e. within each depth-cascaded 64K x 1 BRAM pair, only
+    the UPPER cell is ever read or written; A15 is stuck at 1. The
+    ascending ROM load makes the +$8000 writes win everywhere. (All
+    prior chipram tests — ramp, pair writes at $5xx — stayed inside
+    one 32K half, so H29 verification missed it.)
+    Root cause: pack.cc pack_bram maps logical ADDRARDADDR[15] onto
+    bel pin ADDRARDADDRL15 via port_multixform (correct: that pin is
+    the lower/upper select of a cascaded pair, same net on both
+    members, RAM_EXTENSION tells each cell which polarity selects it),
+    but the post-transform tie-up loop then UNCONDITIONALLY
+    disconnects ADDRARDADDRL15/ADDRBWRADDRL15 and ties them to VCC
+    (only correct for non-cascaded RAMB36). The netlist was fine all
+    along (yosys drives bit 15 with the real address MSB on both
+    cells). Fix: only tie the pins when they are not already driven.
+    The openXC7 fork has the IDENTICAL tie loop
+    (nextpnr-xilinx/xilinx/pack.cc:866) — confirmed by inspection. Upstream candidate alongside H29 — H29+H30 together
+    are "depth-cascaded BRAM never worked in nextpnr-xilinx fasm/pack".
+    Verified on hardware (v17, 2026-07-30): 4K fingerprint map 32/32
+    byte-perfect, and the machine BOOTS TO THE BASIC READY PROMPT —
+    "THE MEGA65 PERSONAL COMPUTER / BASIC 65 V920418 / READY." on
+    HDMI, CPU in the KERNAL idle loop ($E1C5-$E201). End of the
+    bring-up ladder: blinky → MMCM → HDMI → hyppo → SD/FAT → ROM
+    load → MEGA65-mode BASIC.
+
+## Uncarve phase (2026-08-06 →)
+
+Building back up from the carved v17 boot state to a maximum
+functional wukong build. Out by choice: ethernet (wukong PHY ≠ R6
+PHY), opl2, mouse_input, touch, iec_serial; fpgatemp stays stubbed
+(XADC). Ladder, one component per build: v18 rain → v19
+visual_keyboard → v20 framepacker → v21 buffereduart → v22 multisid
+→ v23 audio_complex → UberDDR3 attic RAM → 40.5 MHz cpuclock.
+Process rule learned on v18: `rm -rf openxc7/work` after EVERY
+vhdl.lst change — ghdl -m happily elaborates the stale stub
+architecture out of the work library (tell: yosys "Used module:
+<entity>_Bstub" + a ghdl "also defined in ...stub" warning); verify
+the real architecture name in the synth log before waiting out PnR.
+
+H31. **2026-08-08: "ROUTING GOT SLOW" WAS ~95% ONE NET — MMCM/PLL
+    LOCKED OUTPUTS FLOOD ROUTER2; TRUE OF EVERY MEGA65 ROUTE EVER
+    DONE HERE.** v18 (+rain) PnR ballooned to ~40 min vs v17's 7m21s.
+    False lead first: binary provenance (v17 was built from the dirty
+    bring-up tree — now tag v17-boots-src — v18 from the clean
+    fixes-integration — tag v18-run1-src; the deltas are
+    diagnostics-only, and upstream meanwhile adopted gatecat's own
+    router2 const-ripup fix 90b9be48, == flipped to !=, stops the
+    walk at the const wire WITHOUT unbinding vs ours which unbinds
+    through the null-pip tap — semantics differ, untested on mega65).
+    Controls with one binary (worktree nextpnr-v17bin, branch
+    diag/router2-phase-timing): v17 netlist 7m39s, v18 netlist
+    40m46s — netlist, not binary/environment. New always-on router2
+    diagnostics (commits 973264c6 + 78a8aa7b): per-iteration phase
+    line (quads | halves | serial | retry; router2 partitions nets by
+    bounding box into 4 parallel quadrant bins, 2+2 half-die bins at
+    2-way parallelism, a serial bin for nets crossing both split
+    axes, then serial retries; <200-net queues take an uninstrumented
+    fast path) and a top-10 slow-net report (>=1 s, with phase, bb,
+    arc count). Verdict: iter1 halves 854 s of 988; iter2 halves
+    1130 s of 1237 — and the naming run pinned ~all of it on
+    `audio_tone.clock.locked` (MMCME2_ADV LOCKED → 32 FDRE CE + 5
+    LUTs, 37 arcs, ~22 s/ARC; plus clocks.locked_pll_cpu, 2 arcs).
+    v17 had the same disease milder (locked = 179+16 s of its ~4-min
+    route, ~80%); rain merely widened locked's bb (a sink drifted:
+    26→65 tiles) and added congestion so it failed iter1 and re-ran
+    in iter2. NOT a chipdb gap: prjxray shows LOCKED really has ONE
+    escape pip (CMT_LR_LOWER_B_MMCM_LOCKED->CMT_TOP_LOGIC_OUTS_L_
+    B18_1) — it's the A* flooding its 25000×bb-perimeter budget per
+    arc through a single-wire bottleneck under a weak lookahead
+    (upstream perf story; const nets are immune — each arc terminates
+    at the nearest tap: GND 43k arcs in 6.4 s).
+    FIX (design side, hardware-pending): synchronise LOCKED once and
+    fan out the registered copy — audio_clock.vhdl (3-FF sync on the
+    pcm clock; count/clken async-clear converted to sync clear; rsto
+    from the sync) and clocking50mhz.vhdl (3-FF sync on always-
+    running clk_in for the ANDed lock term feeding master_reset).
+    Also a genuine CDC improvement (raw async LOCKED gated 32 CEs) —
+    upstream candidate for mega65-core. Result: v18b PnR = 4m45s
+    including bitstream; iter1 halves 854→6.7 s; all clocks PASS
+    (cpu 37.6 @ 20, pixel 97.2 @ 81). Routing is now ~40 s — faster
+    than the v17 era ever was.
+
+H32. **2026-08-08: v19 (visual_keyboard) — PIXELCLOCK CLOSURE IS
+    SEED-SENSITIVE; NEXTPNR TREATS A FAILING CLOCK AS FATAL.** Default
+    seed: pixelclock 77.31 vs 81 MHz required → nextpnr ERROR, no
+    bitstream (critical path = LUT chain from
+    visual_keyboard0.address[1], the OSK address decode). --seed 2:
+    89.55 MHz PASS, container19.bit produced. build.sh grew SEED= and
+    TIMING_ALLOW_FAIL= env knobs. Utilization: RAMB36 unchanged
+    120/135 (the zoom ram32x1024 landed in RAMB18s, 11/270), LUTs
+    41% — no H25-style LUTRAM fallback explosion.
+
+H33. **2026-08-08: v20 (framepacker) — GHDL-YOSYS CANNOT SYNTHESISE
+    SLICES WITH SIGNAL-DEPENDENT WIDTH; PLUS A REPORTABLE GHDL
+    CRASH.** framepacker.vhdl's RLE bit-packer used five slices whose
+    WIDTH depends on bit_queue_len ("left and right bounds of a slice
+    must be either constant or dynamic"): lines ~393 (inside a
+    report!), 468/469, 581, 597, 601. Rewritten semantics-preserving
+    as full-word shift/mask forms (constant ALL_ONES32; shift_right
+    with dynamic amount = barrel shifter is fine) — keep-top-L /
+    append-below / zero-pad idioms. Upstream candidate for
+    mega65-core (unblocks any ghdl-based flow; Vivado semantics
+    unchanged). Secondary find: after printing those errors ghdl
+    CRASHED — "GHDL Bug occurred", CONSTRAINT_ERROR at
+    elab-vhdl_context.adb:756 (error-recovery path) — reportable to
+    ghdl/ghdl with a trivial repro. Also reverted the H28
+    framepacker `fastio_rdata => open` carve back to
+    `std_logic_vector(fastio_rdata) => data_o`.
+
+H34. **2026-08-08: UberDDR3 LEAF TEST BUILDS CLEAN THROUGH HIMBAECHEL —
+    ISERDES/OSERDES/IDELAY/IDELAYCTRL ALL PLACE, ROUTE AND EMIT FASM.**
+    New leaf project himbaechel-wukong/ddr3/ (top.v + build.sh +
+    wukong-ddr3.xdc extracted from the mega65 XDC): replicates the
+    mega65 clock chain exactly (50→MMCM×27/25→54→PLL×30→324/324p90/81
+    + PLL×20/5→200; H31-style locked sync) and instantiates the REAL
+    ddr3_top_wukong (sources read from the mega65 tree; generics
+    12346/3086 ps as in sdram_controller_wukong) plus a 64-word
+    wishbone memtest (led0=calib_complete; led1 solid=PASS,
+    blink=FAIL, dark=stuck). Result: full flow OK first try — 18
+    ISERDESE2 + 43 OSERDESE2 + 18 IDELAYE2 + 1 IDELAYCTRL placed, 715
+    SERDES/DELAY fasm lines, clk81 closes at 109 MHz, top.bit
+    produced. ODELAYE2 moot (ddr3_top_wukong hardcodes
+    ODELAY_SUPPORTED=0 — Artix has no HP banks; i_ddr3_clk_90 path).
+    Open question for hardware: IDELAYCTRL fasm is routing-only
+    (REFCLK/RST/RDY pips, no site-enable feature) — if calibration
+    never completes on the board, that's suspect #1. Hardware verdict
+    pending; on PASS, the mega65 unstub is: drop ddr3_top_wukong_stub.v
+    from openxc7/Makefile VLOG_FILES (add the 3 real verilog files),
+    retire cartridge/expansionram_eternally_busy in slow_devices.
+
+H35. **2026-08-08: VIVADO A/B OF THE DDR3 LEAF — FASM-LEVEL VERDICT:
+    NO FUNCTIONAL GAP FOUND; IDELAYCTRL WORRY CLEARED.** Same
+    top.v/UberDDR3 sources + XDC built with Vivado 2023.2
+    (himbaechel-wukong/ddr3/vivado/build.tcl; needed one XDC add the
+    leaf extraction had missed: `set_property INTERNAL_VREF 0.675
+    [get_iobanks 16]` — himbaechel IGNORES that property (xdc.cc
+    warning) but independently INFERS bank vref from SSTL input
+    standards and emits HCLK_IOI3.VREF.V_675_MV itself; value
+    happens to be right for SSTL135). Decoded with bit2fasm and
+    diffed per feature class (placement differs; DDR3 pins are
+    XDC-fixed so IO tiles are comparable):
+    - VREF + STEPDOWN: identical.
+    - IDELAYCTRL: NO site-enable feature exists — Vivado also emits
+      only REFCLK routing. Nothing to miss.
+    - IDELAY: VAR_LOAD 18=18; ISERDES SRTYPE.SYNC 18=18.
+    - ILOGIC DDLY select: alternative encodings — we emit the
+      LIOI_ILOGIC*_DDLY pip, Vivado the IDELMUXE3.P1 site feature;
+      P1 = !bit (28_26/29_101 clear), bits agree.
+    - DATA_RATE_TQ "gap" dissolved: all 18 TQ-connected OSERDES
+      (DQ/DQS) are BUF per the RTL and we emit BUF; Vivado's 23 SDRs
+      sit on cmd serialisers with TQ UNUSED (yosys trims the port,
+      himbaechel then defaults BUF; Vivado programs the don't-care).
+    - Remaining diffs are Vivado default/don't-care emissions on
+      unused site halves (phantom ISERDES.MODE/SRTYPE.ASYNC/
+      IDELAY_TYPE_FIXED on output-only tiles, IS_Dx_INVERTED +
+      TDDR.SRUSED on unused-TQ cells, BUFR_DIVIDE.BYPASS, IN_TERM.
+      NONE spread, clk_in pullup, LED DRIVE group naming).
+    Methodology note: this Vivado-reference fasm diff (as for MMCM
+    H-series and TMDS) is cheap (~5 min Vivado run for a leaf) and
+    should precede hardware for every new primitive class.
+
+## Strip-list decisions
+
+- UberDDR3/attic: stubbed (this file). User confirmed sound/OPL can also be
+  tied off later if LUTs demand it.

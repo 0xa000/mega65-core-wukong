@@ -1,0 +1,11 @@
+# Generated ghdl libraries (rebuilt by the Makefile)
+work/
+unisim/
+xpm/
+# Build artifacts and logs
+container.json
+*.log
+*.err
+abc.history
+iomapper-synth.v
+files-all.lst

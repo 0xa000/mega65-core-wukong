@@ -559,6 +559,10 @@ architecture Behavioural of gs4510 is
   signal slow_access_ready_toggle_buffer : std_logic := '0';
   signal slow_access_pending_write : std_logic := '0';
   signal slow_access_data_ready : std_logic := '0';
+  -- openXC7 bring-up (FINDINGS.md H26): watchdog on the slow-device bus.
+  -- A fetch/read on an address no device acks would otherwise hang the
+  -- memory state machine forever (hard CPU wedge, monitor included).
+  signal slow_access_timeout : unsigned(9 downto 0) := (others => '0');
 
   signal slow_prefetch_enable : std_logic := '0';
   signal slow_cache_enable : std_logic := '1';
@@ -1480,6 +1484,16 @@ architecture Behavioural of gs4510 is
   signal math_output_value_low : unsigned(31 downto 0) := (others => '0');
   signal math_output_value_high : unsigned(31 downto 0) := (others => '0');
 
+  -- The 16 math units originally drove math_output_value_low/high as a
+  -- registered tristate bus ('Z' when not selected). Vivado converts internal
+  -- tristates to muxes; GHDL synthesis refuses multiple drivers. Give each
+  -- unit its own output and mux explicitly. The mux select is the output
+  -- counter delayed one mathclock cycle, which is when each unit's registered
+  -- output is valid on the old bus.
+  type math_unit_output_t is array(0 to 15) of unsigned(63 downto 0);
+  signal math_unit_output : math_unit_output_t := (others => (others => '0'));
+  signal math_output_counter_sel : integer range 0 to 15 := 2;
+
   -- Start with input and outputting enabled
   signal math_unit_flags : unsigned(7 downto 0) := x"03";
   -- Each write to the math registers is passed to the math unit to handle
@@ -1581,7 +1595,10 @@ begin
     NUM_INV_INC => 2,
     NUM_INV_DELAY => 2,
     POST_PROC_EN => true,
-    IS_SIM => false )
+    -- openXC7: ring oscillators are combinatorial loops, which nextpnr's
+    -- timing graph rejects outright. IS_SIM=true uses neoTRNG's built-in
+    -- clocked LFSR instead (PRNG, not TRNG - fine for bench bring-up).
+    IS_SIM => true )
     port map (
       clk_i => clock,
       enable_i => trng_enable,
@@ -1610,8 +1627,7 @@ begin
       input_value_number => math_input_number,
       input_value => math_input_value,
       output_select => math_output_counter,
-      output_value(31 downto 0) => math_output_value_low,
-      output_value(63 downto 32) => math_output_value_high
+      output_value => math_unit_output(unit)
       );
   end generate;
 
@@ -1625,8 +1641,7 @@ begin
       input_value_number => math_input_number,
       input_value => math_input_value,
       output_select => math_output_counter,
-      output_value(31 downto 0) => math_output_value_low,
-      output_value(63 downto 32) => math_output_value_high
+      output_value => math_unit_output(unit)
       );
   end generate;
 
@@ -1640,10 +1655,19 @@ begin
       input_value_number => math_input_number,
       input_value => math_input_value,
       output_select => math_output_counter,
-      output_value(31 downto 0) => math_output_value_low,
-      output_value(63 downto 32) => math_output_value_high
+      output_value => math_unit_output(unit)
       );
   end generate;
+
+  -- Explicit replacement for the old registered tristate output bus
+  process (mathclock) is
+  begin
+    if rising_edge(mathclock) then
+      math_output_counter_sel <= math_output_counter;
+    end if;
+  end process;
+  math_output_value_low <= math_unit_output(math_output_counter_sel)(31 downto 0);
+  math_output_value_high <= math_unit_output(math_output_counter_sel)(63 downto 32);
 
   shadowram0 : entity work.shadowram port map (
     clkA      => clock,
@@ -5372,9 +5396,21 @@ begin
                                         -- isn't asking us to do anything.
               proceed <= '1';
               slow_access_write_drive <= '0';
+              slow_access_timeout <= (others => '0');
             else
-                                        -- Otherwise keep waiting for slow memory interface
-              null;
+              -- openXC7 bring-up (H26): give up after ~1024 cycles instead
+              -- of hanging forever on an unacknowledged slow-bus access.
+              -- Whatever is on slow_access_rdata gets consumed as the read
+              -- value. Note: if the device acks late, its toggle state is
+              -- left desynced — acceptable while the slow bus is stubs.
+              if slow_access_timeout = "1111111111" then
+                slow_access_desired_ready_toggle <= slow_access_ready_toggle;
+                proceed <= '1';
+                slow_access_write_drive <= '0';
+                slow_access_timeout <= (others => '0');
+              else
+                slow_access_timeout <= slow_access_timeout + 1;
+              end if;
             end if;
           else
             report "Waitstate countdown. wait_states=$" & to_hstring(wait_states);

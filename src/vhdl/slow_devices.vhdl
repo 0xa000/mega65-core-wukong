@@ -183,7 +183,9 @@ architecture behavioural of slow_devices is
 
 begin
 
-  opl2fm0: entity work.opl2
+  -- component instantiation so GHDL treats the Verilog opl2 module as a
+  -- blackbox ('entity work.opl2' mixed-language binding is Vivado-only)
+  opl2fm0: opl2
     port map (
       clk => cpuclock,
       reset => reset_inverted,
@@ -339,9 +341,13 @@ begin
       --end if;
 
       -- Mark expansion RAM as present if the busy flag ever clears
-      if expansionram_busy='0' then
-        expansionram_eternally_busy <= '0';
-      end if;
+      -- openXC7 Wukong bring-up: attic RAM is a dead stub and the
+      -- ExpansionRAMReadWait state has no timeout (its ready-toggle wait
+      -- wedged the CPU; FINDINGS H21). Keep the RAM eternally busy so all
+      -- attic accesses take the instant dummy-response path.
+      -- if expansionram_busy='0' then
+      --   expansionram_eternally_busy <= '0';
+      -- end if;
 
       report "State = " & slow_state'image(state) & " expansionram_data_ready_toggle = "
         & std_logic'image(expansionram_data_ready_toggle)
@@ -655,26 +661,14 @@ begin
         end if;
 
       when CartridgePortRequest =>
-          report "Starting cartridge port access request, w="
-            & std_logic'image(slow_access_write);
-        cart_access_request <= '1';
-        cart_access_read <= not slow_access_write;
-        cart_access_address(27 downto 0) <= slow_access_address;
-        cart_access_address(31 downto 28) <= (others => '0');
-        cart_access_wdata <= slow_access_wdata;
-        if cart_access_accept_strobe = '1' then
-          cart_access_request <= '0';
-          if slow_access_write = '1' then
-            report "PUBLISH: C64 cartridge port write dispatched asynchronously.";
-            slow_access_ready_toggle <= slow_access_request_toggle;
-            state <= Idle;
-          else
-            state <= CartridgePortAcceptWait;
-            report "C64 cartridge port read commenced.";
-          end if;
-        --else
-        --  state <= CartridgePortRequest;
-        end if;
+        -- openXC7 Wukong bring-up: there is no physical cartridge port on
+        -- this board; hyppo's cartridge probe wedged the CPU in the slow-bus
+        -- handshake (see openxc7/FINDINGS.md H19). Answer instantly with an
+        -- empty bus, as an absent cartridge would read.
+        report "Cartridge port access on cartless target: returning $FF";
+        slow_access_rdata <= x"FF";
+        slow_access_ready_toggle <= slow_access_request_toggle;
+        state <= Idle;
       when CartridgePortAcceptWait =>
         if cart_access_read_strobe = '1' then
           cart_access_request <= '0';

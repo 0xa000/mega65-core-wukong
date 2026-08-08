@@ -95,8 +95,8 @@ begin
         else
           output_value <= p;
         end if;
-      else
-        output_value <= (others => 'Z');
+      -- (previously drove 'Z' when deselected onto a shared tristate bus;
+      -- outputs are now per-unit and muxed in gs4510, so just hold the value)
       end if;
     end if;
   end process;

@@ -147,7 +147,10 @@ begin  -- behavioural
   -- inputs : pixelclock, <reset>
   -- outputs: colour, is_sprite_out
   main: process (pixelclock,sprite_number,sprite_h640,x640_in,x320_in,x_offset)
-    variable sprite_number_mod_4 : integer range 0 to 7 := (sprite_number mod 4) * 2;
+    -- (initializer moved into the process body: GHDL synthesis rejects
+    -- signal-dependent variable defaults; sprite_number is constant per
+    -- instance so recomputing each activation is equivalent)
+    variable sprite_number_mod_4 : integer range 0 to 7;
     variable pixel_16 : std_logic_vector(3 downto 0);
     variable sprite_color2_bits  : std_logic_vector(1 downto 0);
     variable sprite_color16_bits : std_logic_vector(3 downto 0);
@@ -155,6 +158,7 @@ begin  -- behavioural
     variable x_offset_bits : std_logic_vector(5 downto 0);
     
   begin  -- process main
+    sprite_number_mod_4 := (sprite_number mod 4) * 2;
     if sprite_h640='1' then
       x_in <= x640_in;
 --      report "x_in <= x640_in";

@@ -1,0 +1,16 @@
+src/verilog/sid_voice_8580.v
+src/verilog/sid_envelope.v
+src/verilog/hyper_xface.v
+src/verilog/6502_alu.v
+src/verilog/6502_mux.v
+src/verilog/6502_reg.v
+src/verilog/6502_timing.v
+src/verilog/6502_top.v
+src/verilog/6502_ucode.v
+src/verilog/monitor_top.v
+src/verilog/monitor_mem.v
+src/verilog/monitor_ctrl.v
+src/verilog/monitor_bus.v
+src/verilog/asym_ram_sdp.v
+src/verilog/syn_fifo.v
+openxc7/opl2_stub.v

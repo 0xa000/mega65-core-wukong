@@ -48,6 +48,7 @@ architecture RTL of clocking50mhz is
   signal locked_mmce_clock54 : std_logic;
   signal locked_pll_cpu      : std_logic;
   signal locked_pll_eth      : std_logic;
+  signal locked_sync         : std_logic_vector(2 downto 0) := (others => '0');
 
 begin
 
@@ -270,6 +271,17 @@ begin
   bufg_clock100    : BUFG port map ( I => clock100_u   , O => clock100    );
   bufg_clock200    : BUFG port map ( I => clock200_u   , O => clock200    );
 
-  locked <= locked_mmce_clock54 and locked_pll_cpu and locked_pll_eth;
+  -- The LOCKED outputs are asynchronous, and each MMCM/PLL site pin has a
+  -- single escape wire into fabric — synchronise the combined lock term on
+  -- the always-running input clock and fan out the registered copy only
+  -- (the consumer is master_reset in the top level).
+  process(clk_in)
+  begin
+    if rising_edge(clk_in) then
+      locked_sync <= locked_sync(1 downto 0) &
+                     (locked_mmce_clock54 and locked_pll_cpu and locked_pll_eth);
+    end if;
+  end process;
+  locked <= locked_sync(2);
 
 end rtl;

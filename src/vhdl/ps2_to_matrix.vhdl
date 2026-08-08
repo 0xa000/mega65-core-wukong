@@ -450,31 +450,35 @@ begin  -- behavioural
         end if;
       end if;
 
-    end if;
+      -- update keyboard matrix memory
+      -- (moved inside the clocked block: GHDL synthesis cannot mix a clocked
+      -- region with a combinational tail reading its variables; signals still
+      -- transition after the edge and are sampled by the RAM one edge later,
+      -- so behaviour is unchanged)
+      if km_update = '1' then
+        km_index_col := to_unsigned(km_index,7)(2 downto 0);
+        case km_index_col is
+          when "000" => keyram_wea <= "00000001";
+          when "001" => keyram_wea <= "00000010";
+          when "010" => keyram_wea <= "00000100";
+          when "011" => keyram_wea <= "00001000";
+          when "100" => keyram_wea <= "00010000";
+          when "101" => keyram_wea <= "00100000";
+          when "110" => keyram_wea <= "01000000";
+          when "111" => keyram_wea <= "10000000";
+          when others => keyram_wea <= x"00";
+        end case;
+      else
+        keyram_wea <= x"00";
+      end if;
 
-    -- update keyboard matrix memory
-    if km_update = '1' then
-      km_index_col := to_unsigned(km_index,7)(2 downto 0);
-      case km_index_col is
-        when "000" => keyram_wea <= "00000001";
-        when "001" => keyram_wea <= "00000010";
-        when "010" => keyram_wea <= "00000100";
-        when "011" => keyram_wea <= "00001000";
-        when "100" => keyram_wea <= "00010000";
-        when "101" => keyram_wea <= "00100000";
-        when "110" => keyram_wea <= "01000000";
-        when "111" => keyram_wea <= "10000000";
-        when others => keyram_wea <= x"00";
-      end case;
-    else
-      keyram_wea <= x"00";
-    end if;
+      keyram_address <= 0; -- This avoids a latch
+      if to_integer(to_unsigned(km_index,7)(6 downto 3)) < 9 then
+        keyram_address <= to_integer(to_unsigned(km_index,7)(6 downto 3));
+      end if;
+      keyram_di <= (7 downto 0 => km_value); -- replicate value bit across byte
 
-    keyram_address <= 0; -- This avoids a latch
-    if to_integer(to_unsigned(km_index,7)(6 downto 3)) < 9 then
-      keyram_address <= to_integer(to_unsigned(km_index,7)(6 downto 3));
     end if;
-    keyram_di <= (7 downto 0 => km_value); -- replicate value bit across byte
 
   end process keyread;
 

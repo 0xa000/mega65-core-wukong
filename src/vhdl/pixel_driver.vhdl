@@ -1473,7 +1473,10 @@ begin
               ;
 
       -- Generate half-rate composite video pixel toggle
-      cv_pixel_strobe <= cv_pixel_toggle;
+      -- (was cv_pixel_strobe, which is also driven by the concurrent
+      -- selected assignment from the frame generators — double driver.
+      -- cv_pixel_strobe_int was declared but unused; redirect here.)
+      cv_pixel_strobe_int <= cv_pixel_toggle;
       cv_pixel_toggle <= not cv_pixel_toggle;
       
       pal50_select_internal_drive <= pal50_select;

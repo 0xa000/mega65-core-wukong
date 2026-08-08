@@ -433,18 +433,18 @@ begin
 --      expansionram_current_cache_line_valid => current_cache_line_valid,
 
       -- Expansion / cartridge port.
-      cart_nmi   => 'Z',
-      cart_irq   => 'Z',
-      cart_dma   => 'Z',
-      cart_exrom => 'Z',
+      cart_nmi   => '1', -- openXC7: 'Z'+setundef-zero = stuck NMI (FINDINGS H20)
+      cart_irq   => '1', -- openXC7: same, stuck IRQ
+      cart_dma   => '1', -- openXC7: same, stuck DMA
+      cart_exrom => '1', -- openXC7: was 'Z'; setundef -zero made it '0' = phantom cartridge (FINDINGS H20)
       cart_ba    => cart_ba,
       cart_rw    => cart_rw,
       cart_roml  => cart_roml,
       cart_romh  => cart_romh,
       cart_io1   => cart_io1,
-      cart_game  => 'Z',
+      cart_game  => '1', -- openXC7: was 'Z'; same
       cart_io2   => cart_io2,
-      cart_d_in  => (others => 'Z'),
+      cart_d_in  => (others => '1'), -- openXC7: empty bus reads high
       cart_a     => cart_a
     );
 

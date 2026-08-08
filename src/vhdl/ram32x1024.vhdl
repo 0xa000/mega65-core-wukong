@@ -39,7 +39,7 @@ end ram32x1024;
 architecture behavioural of ram32x1024 is
 
 	type ram_type is array (0 to SIZE-1) of std_logic_vector (NB_COL*COL_WIDTH-1 downto 0);
-	shared variable RAM : ram_type := (
+	signal RAM : ram_type := (
 		X"00000000",X"ffffff00",X"ab312600",X"66daff00",X"bb3fb800",X"55ce5800",X"1d0e9700",X"eaf57c00",
 		X"b9741800",X"78730000",X"dd938700",X"5b5b5b00",X"8b8b8b00",X"b0f4ac00",X"aa9def00",X"b8b8b800",
 		X"00000000",X"11111100",X"22222200",X"33333300",X"44444400",X"55555500",X"66666600",X"77777700",
@@ -180,30 +180,32 @@ begin
 	process (clka)
 	begin
 		if rising_edge(clka) then
-			if ena = '1' then	
-		 		for i in 0 to NB_COL-1 loop
-					if wea(i) = '1' then
-						RAM(conv_integer(addra))((i+1)*COL_WIDTH-1 downto i*COL_WIDTH)	 := dina((i+1)*COL_WIDTH-1 downto i*COL_WIDTH);
-					end if;			 
-				end loop;
-				douta <= RAM(conv_integer(addra));				
+			if ena = '1' then
+				if conv_integer(wea) = 0 then
+					-- Read gated by not-write (NO_CHANGE mode): an ungated
+					-- read needs READ_FIRST, which yosys forbids on
+					-- dual-clock xilinx BRAMs and falls back to LUTRAM.
+					douta <= RAM(conv_integer(addra));
+				else
+			 		for i in 0 to NB_COL-1 loop
+						if wea(i) = '1' then
+							RAM(conv_integer(addra))((i+1)*COL_WIDTH-1 downto i*COL_WIDTH)	 <= dina((i+1)*COL_WIDTH-1 downto i*COL_WIDTH);
+						end if;
+					end loop;
+				end if;
 			end if;
 		end if;
 		
 	end process;
 
 -------	 Port B	-------
+	-- Port B is read-only: both users in viciv.vhdl tie web to zeros, and
+	-- GHDL synthesis cannot handle a shared-variable RAM written from two
+	-- processes (Vivado-only template). Write loop removed.
 	process (clkb)
 	begin
 		if rising_edge(clkb) then
-			--if enb = '1' then
-				for i in 0 to NB_COL-1 loop
-					if web(i) = '1' then
-						RAM(conv_integer(addrb))((i+1)*COL_WIDTH-1 downto i*COL_WIDTH)	 := dinb((i+1)*COL_WIDTH-1 downto i*COL_WIDTH);
-					end if;			 
-				end loop;
-				doutb <= RAM(conv_integer(addrb));
-			--end if;
+			doutb <= RAM(conv_integer(addrb));
 		end if;
 	end process;
 end behavioural;

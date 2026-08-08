@@ -82,7 +82,11 @@ entity c65uart is
     amiga_mouse_assume_a : out std_logic;
     amiga_mouse_assume_b : out std_logic;
 
-    porte : inout std_logic_vector(7 downto 0) := (others => '0');
+    -- Bit 0 (caps lock) split into a dedicated input: it is input-only, but
+    -- GHDL synthesis treats the whole inout port as one driver, which
+    -- conflicts with the keymapper driving the same net (Vivado muxes this).
+    porte : inout std_logic_vector(7 downto 1) := (others => '0');
+    capslock_in : in std_logic := '1';
     portf : inout std_logic_vector(7 downto 0) := (others => '0');
     portg : inout std_logic_vector(7 downto 0) := (others => '0');
     porth : in std_logic_vector(7 downto 0);
@@ -115,7 +119,10 @@ entity c65uart is
     ascii_key_event_count : in unsigned(15 downto 0);
 
     bucky_key_buffered : in std_logic_vector(6 downto 0) := (others => '0');
-    key_presenting : inout std_logic := '0';
+    -- was inout, but only ever read here; the phantom inout driver combined
+    -- with iomapper's real driver made GHDL emit a posedge-as-value net that
+    -- the yosys plugin cannot import
+    key_presenting : in std_logic := '0';
     key_queue_flush : buffer std_logic := '1'
     );
 end c65uart;
@@ -483,7 +490,7 @@ begin  -- behavioural
       key_queue_flush <= '1';
 
       -- Calculate read value for various ports
-      reg_porte_read <= ddr_pick(reg_porte_ddr,porte,reg_porte_out);
+      reg_porte_read <= ddr_pick(reg_porte_ddr,porte & capslock_in,reg_porte_out);
       reg_portf_read <= ddr_pick(reg_portf_ddr,portf,reg_portf_out);
       reg_portg_read <= ddr_pick(reg_portg_ddr,portg,reg_portg_out);
 

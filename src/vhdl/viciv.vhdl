@@ -979,6 +979,10 @@ architecture Behavioral of viciv is
   -- Palette RAM access via fastio port
   signal palette_we : std_logic_vector(3 downto 0) := (others => '0');
   signal palette_fastio_address : std_logic_vector(9 downto 0) := std_logic_vector(to_unsigned(0,9+1));
+  -- registered copy driven by the clocked write path; the combinational read
+  -- path muxes between this and the live read address (GHDL synthesis cannot
+  -- mix comb and clocked assignment to one signal in the same process)
+  signal palette_fastio_address_reg : std_logic_vector(9 downto 0) := std_logic_vector(to_unsigned(0,9+1));
   signal palette_fastio_rdata : std_logic_vector(31 downto 0) := std_logic_vector(to_unsigned(0,31+1));
 
   -- Palette RAM access for video controller
@@ -1677,6 +1681,10 @@ begin
                                         -- colour RAM all 64KB
         colour_ram_fastio_address <= unsigned(fastio_addr(15 downto 0));
       end if;
+
+      -- default: present the registered (write-path) palette address unless a
+      -- palette read overrides it below
+      palette_fastio_address <= palette_fastio_address_reg;
 
       if fastio_read='0' then
         fastio_rdata <= (others => 'Z');
@@ -2971,15 +2979,15 @@ begin
           null;
         elsif register_number>=256 and register_number<512 then
           -- @IO:C65 $D100-$D1FF VIC-III:PALRED red palette values (reversed nybl order)
-          palette_fastio_address <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
+          palette_fastio_address_reg <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
           palette_we(3) <= '1';
         elsif register_number>=512 and register_number<768 then
           -- @IO:C65 $D200-$D2FF VIC-III:PALGREEN green palette values (reversed nybl order)
-          palette_fastio_address <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
+          palette_fastio_address_reg <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
           palette_we(2) <= '1';
         elsif register_number>=768 and register_number<1024 then
           -- @IO:C65 $D300-$D3FF VIC-III:PALBLUE blue palette values (reversed nybl order)
-          palette_fastio_address <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
+          palette_fastio_address_reg <= palette_bank_fastio & std_logic_vector(register_number(7 downto 0));
           palette_we(1) <= '1';
         else
           null;

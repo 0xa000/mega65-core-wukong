@@ -934,7 +934,7 @@ begin
       -- bit1 = column 8 select (output only)
       porte(7 downto 2) => dummy_e(7 downto 2),
       porte(1) => keyboard_column8_select,
-      porte(0) => capslock_from_keymapper,
+      capslock_in => capslock_from_keymapper,
       -- Port G is M65 only, and has bit-bash interfaces
       portg(7) => hpd_a, -- ADV7511 hot plug detect
       portg(6) => dummy_g(6),
