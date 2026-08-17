@@ -1279,6 +1279,67 @@ H37. **2026-08-08: CROSS-TOOL EXPERIMENT — VIVADO P&R ON THE YOSYS
     whether himbaechel closes on a shallow netlist; (d) hold-fixing
     is a concrete router2 gap worth an upstream note.
 
+H38. **2026-08-17: HDMI COLOR TINTS / LADDER GLYPH NOISE — nextpnr
+X_ORIG_PORT SEPARATOR BUG (LUT INIT corruption).** Three PnR runs of the
+same hdmi netlist gave white/green/yellow test cards; deterministic per
+binary (same seed = byte-identical fasm). Routed-json forensics found
+mangled pin-map attrs ("I4I3 " vs "I4 I3") from upstream fixup_routing
+(xilinx_place.cc:602/617: separator appended after each entry instead of
+between); fasm get_lut_init splits on spaces and dict::operator[]
+silently maps unknown tokens to bit 0 -> wrong INIT for any
+routing-permuted LUT pin carrying >1 logical port. hdmi had 50 corrupted
+LUTs (specimen INIT matched the buggy interpretation bit-for-bit),
+v18b had 5, v19 had 3. Fixed (nextpnr 03319184 + fail-loud 35be5ab5,
+branch fix/lutperm-attr-separator, upstream PR #7 drafted);
+hdmi_lutfix.bit shows correct card, 18b/19 lutfix builds cleaner but
+other symptoms remained (H40/H41). Bug present since the himbaechel
+import; golden builds were lucky draws.
+
+H39. **2026-08-17: TERMMEM/LUTRAM EXONERATED — LEAF LADDER + WEMUX
+DISJOINTNESS.** Suspected 128-deep LUTRAM (termmem = first RAM128X1D
+use) for the matrix corruption: leaf tests PASS on hardware
+(himbaechel-wukong/lutram128 = direct RAM128X1D ROM+RAM;
+himbaechel-wukong/termmemtest = the real termmem.vhdl via ghdl with
+rain-style traffic, at 50 AND 81.25 MHz). Netlist INITs match the VHDL
+image 256/256. RAM128X1D packs with DPRA tied 0 / DPO dangling (reads
+via SPO; functionally single-port). Suspected FF-CE vs DRAM-WE WEMUX
+conflict DISPROVEN: fasm cross-tab shows perfect disjointness (0 of 283
+DRAM slices have both CEUSEDMUX and WEMUX.CE) - the router models the
+CE pin correctly. Pitfall: INIT-content slice->tile mapping gives wrong
+tiles for low-entropy chunks; use feature co-occurrence instead.
+
+H40. **2026-08-17: MATRIX BANNER DROPPED CHARS = UNSYNCHRONISED
+MONITOR-CHAR CDC (period-9 signature).** Dropped banner chars came in
+pairs exactly 9 positions apart, different per build - a rhythm, not
+addressing. monitor_top (uartclock=cpuclock) feeds monitor_char_valid
+raw into rain.vhdl's pixelclock process; ack returned combinationally.
+Vivado times the same-MMCM 1:4 crossing; nextpnr ignores cross-domain
+paths entirely (upstream issue candidate). Fix f90402823: 2-FF sync on
+valid + registered ack. HARDWARE-CONFIRMED (v27): banner complete.
+Remaining matrix-mode issue: glyph pixel displacements (jagged/zig-zag)
+persist across pixel-Fmax 97->55 builds, so not seed timing - next hunt
+is the H25 read-during-write family in the render path.
+
+H41. **2026-08-17: v21+ HYPPO HALT = BUFFEREDUART READ DRIVER NEVER
+TRISTATES (wire-OR fastio bus contamination).** All rungs >=21 stopped
+at the hyppo flash-menu hint (white border, deliberate nfm1 loop).
+Live JTAG+serial diagnosis: $D611 reads $60 = real $00 OR uart
+offset-1 idle status (rx_empty|tx_empty) -> phantom NO SCROLL+CAPS ->
+hyppo halts by design; after PC bypass (t1/gA65B/t0) hyppo found the
+SDHC card but disk-count=00 because the sector buffer $FFD6E00 reads
+the uart register bank; kill shot: write $0A to $D0E0 then $03 to the
+buffer -> buffer reads $0B = $0A|$03. Under ghdl+yosys the
+conditional-Z fastio_rdata driver drives its 16-register bank at EVERY
+address, OR-merged onto the shared bus (framepacker's equivalent
+tristate synthesises fine - difference unexplained, repro extraction
+pending; upstream issue candidate, possibly the plugin 'Z'->'x'
+class). Workaround af32526e5 (v27): fastio_rdata => open again.
+**v27 BOOTS TO BASIC with the full v25 feature set incl. DDR3 attic
+RAM.** Debug playbook additions: mon.py (himbaechel-wukong/mega65/),
+hyppo screen $0400 is 16-bit (2 bytes/cell, 80/row), C65 BASIC screen
+$0800 8-bit; m65 -S during hyppo derails the machine - dump charmem
+via monitor instead; HICKUP.sym maps hyppo addresses.
+
 ## Strip-list decisions
 
 - UberDDR3/attic: stubbed (this file). User confirmed sound/OPL can also be
