@@ -117,6 +117,12 @@ architecture rtl of matrix_rain_compositor is
   -- Cursor starts at top of normal screen
   signal te_cursor_address : integer := te_screen_start;
   signal monitor_char_primed : std_logic := '0';
+  -- The monitor char handshake crosses from uartclock into pixelclock;
+  -- synchronise the control signals so skewed arrival cannot drop or
+  -- duplicate characters (the char bus itself is stable while valid=1).
+  signal monitor_char_valid_sync1 : std_logic := '0';
+  signal monitor_char_valid_sync2 : std_logic := '0';
+  signal terminal_emulator_ack_reg : std_logic := '1';
   signal terminal_emulator_fast : std_logic := '1';
   
   signal erase_terminal_memory : std_logic := '0';
@@ -206,7 +212,9 @@ architecture rtl of matrix_rain_compositor is
 begin  -- rtl
 
   -- This will stay high until monitor_char_valid is dropped.
-  terminal_emulator_ack <= not monitor_char_primed;
+  -- Registered copy, so the uartclock side never samples a glitching
+  -- combinational output.
+  terminal_emulator_ack <= terminal_emulator_ack_reg;
   
   screenram0:   entity work.termmem port map (
     clk => pixelclock,
@@ -252,7 +260,13 @@ begin  -- rtl
     if rising_edge(pixelclock) then
 
       xcounter_out <= xcounter_in;
-      
+
+      -- Synchronise the uartclock-domain handshake input, and register
+      -- the ack we present back to it.
+      monitor_char_valid_sync1 <= monitor_char_valid;
+      monitor_char_valid_sync2 <= monitor_char_valid_sync1;
+      terminal_emulator_ack_reg <= not monitor_char_primed;
+
       screenram_busy := '0';
 
       -- Work out how many rows of text, and how many pixels in the remainder
@@ -367,14 +381,14 @@ begin  -- rtl
         end if;
       end if;
 
-      if monitor_char_valid = '0' then
+      if monitor_char_valid_sync2 = '0' then
         monitor_char_primed <= '1';
       end if;
       if terminal_emulator_fast = '1' then
         terminal_emulator_ready <= '1';
         terminal_emulator_fast <= '0';
         screenram_we <= '0';
-      elsif monitor_char_valid = '1' and screenram_busy = '0'
+      elsif monitor_char_valid_sync2 = '1' and screenram_busy = '0'
         and monitor_char_primed = '1' then
         terminal_emulator_ready <= '0';
         monitor_char_primed <= '0';
