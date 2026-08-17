@@ -1262,7 +1262,11 @@ begin
     fastio_addr => unsigned(address),
     fastio_write => w,
     fastio_read => r,
-    std_logic_vector(fastio_rdata) => data_o,
+    -- H41: the read driver never tristates under ghdl+yosys and wire-ORs
+    -- its register bank onto the shared bus at every address (phantom
+    -- NO SCROLL in $D611, sector buffer unreadable). Disconnect until the
+    -- synthesis bug is fixed; writes still work.
+    fastio_rdata => open,
     fastio_wdata => unsigned(data_i)
     );
 
