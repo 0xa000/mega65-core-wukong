@@ -1416,3 +1416,17 @@ Next: VCD-probe skip_bytes/row_counter/line_screen_address FFs in the
 netlist sim at the boundary (names survive flattening). NOTE for board
 tests: if a REJECT row is visible on the board in matrix mode, H43 is
 hardware-real, not a sim artifact.
+
+H44 (2026-08-18): NEXTPNR CRASH "attempting to reserve sink input path
+wire 'X98Y31/SLICE_X0Y0.WEMUX_OUT' for nets '$PACKER_VCC_NET' and
+'$abc...flatten\hdmi0...'" — router2 setup aborts right after clock
+routing. Hit on the FIRST v29 attempt (no-techmap netlist + rain
+variant-A fix, SEED=5, A+diag binary); v28 (same flow, different
+netlist) and v29 attempt 2 (SEED=6) route fine, so it is placement/
+seed-dependent. Mechanism smell: with native RAM256X1S packing the
+DRAM WE path uses WEMUX; a slice got a VCC tie and a real WE net
+assigned to the same WEMUX_OUT reservation — pack/route interface bug,
+possibly the same WEMUX modeling area H39 examined (there the router
+handled CE/WE conflicts correctly; this is the reservation step).
+Upstream nextpnr issue candidate; repro = seed sweep on a no-techmap
+container netlist until the placer parks the offending pair together.
