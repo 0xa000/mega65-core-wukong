@@ -659,6 +659,12 @@ begin  -- rtl
           fetch_next_char <= '1';
           column_counter <= 0;
           column_visible <= '0';
+          -- Anchor the 2x pixel-stretch phase at the start of every raster
+          -- line. It previously free-ran across lines; with an odd number
+          -- of toggles per line the phase flipped every scanline, shifting
+          -- alternate scanlines of each glyph row one 640H pixel sideways
+          -- (jagged / zig-zag glyph edges in matrix mode).
+          char_bit_stretch <= '0';
           -- reset fetch address to start of line, unless
           -- we are advancing to next line
           -- XXX doesn't yet support double-high chars
