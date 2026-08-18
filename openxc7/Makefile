@@ -65,6 +65,10 @@ analyze: import
 # Verilog is read separately and linked by name at synth_xilinx time.
 # Order-only dep: analyze re-runs each time (phony) but an existing
 # container.json is not clobbered by it — delete the json to force re-synth.
+# v28: lutram_s_map.v techmap DROPPED — it was an openXC7 nextpnr-xilinx-era
+# workaround; himbaechel packs RAM32/64/128/256/512X1S natively (pack_dram.cc,
+# hardware-proven by termmemtest leaf), and the forced RAM128X1D rewrite is a
+# zig-zag suspect (structure never leaf-tested as a whole).
 container.json: | analyze
 	yosys -m ghdl -p " \
 	  read_verilog xpm_cdc_impl.v; \
@@ -78,7 +82,6 @@ container.json: | analyze
 	  synth_xilinx -arch xc7 -flatten -abc9 -top $(TOP); \
 	  delete t:\$$print; \
 	  delete t:\$$scopeinfo; \
-	  techmap -map lutram_s_map.v; \
 	  setattr -mod -unset keep_hierarchy; \
 	  setattr -unset keep_hierarchy; \
 	  flatten; \
