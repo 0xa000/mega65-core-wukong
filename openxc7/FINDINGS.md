@@ -1430,3 +1430,27 @@ possibly the same WEMUX modeling area H39 examined (there the router
 handled CE/WE conflicts correctly; this is the reservation step).
 Upstream nextpnr issue candidate; repro = seed sweep on a no-techmap
 container netlist until the placer parks the offending pair together.
+
+H43-RESOLVED (2026-08-18 23:59): the one-text-row shift is a SIM-ONLY
+ARTIFACT — root cause is a YOSYS WRITE_VERILOG BUG, hardware flow is
+clean. Proof chain: VCD of the netlist sim showed skip_bytes stuck at 0
+and osk_rasters_used with z bits at the row 4->5 boundary (lsa 2796
+held instead of advancing to 2846 while row_counter advanced - exactly
+one missed += skip_bytes). The verilog text has LUT readers of
+skip_bytes[10:1] with NO driver and no alias assign (only the constant
+bits are assigned). But the JSON of the SAME design state has ZERO
+dangling read nets (sole hit = a $specify2 timing cell): every reader
+input is driven by net-id. nextpnr consumes the json -> the board never
+had the bug; v27's matrix screen had no REJECT row. write_verilog
+drops the FF-output-to-alias connection for part of a wire whose other
+bits are constant-folded (assign {skip_bytes[31:11], skip_bytes[0]} =
+0 is emitted; bits [10:1] left floating). 30-LINE REPRO:
+himbaechel-wukong/rainleaf/skiptest/ (skiptest.vhdl + recipe; verilog
+shows 0 FF-driven skip_bytes bits, json shows full connectivity) -
+yosys upstream issue candidate. HARNESS CAVEAT recorded: iverilog
+netlist sims via write_verilog can carry phantom x-corruption on
+alias-dropped wires - cross-check the json connectivity before
+trusting a netlist-sim divergence (the techmap-vs-nomap bit-identical
+comparison remains valid - both sides carried the same artifact).
+Also from this hunt: osk_rasters_used bits 9:10 legitimately pruned
+(unread); wreduce narrowing skip_bytes 32->11 bits legitimate.
