@@ -1344,3 +1344,33 @@ via monitor instead; HICKUP.sym maps hyppo addresses.
 
 - UberDDR3/attic: stubbed (this file). User confirmed sound/OPL can also be
   tied off later if LUTs demand it.
+
+H42. **2026-08-18: MATRIX-MODE GLYPH ZIG-ZAG = RTL BUG IN rain.vhdl
+(free-running pixel-stretch phase), NOT a toolchain issue.** Built a
+differential sim harness (himbaechel-wukong/rainleaf/): the real
+rain.vhdl + termmem + lfsr16 leaf, ghdl RTL sim vs post-synthesis
+netlist sim (iverilog + Vivado unisims) with byte-identical stimulus
+(synthetic PAL raster: strobe every 3rd 81 MHz cycle, 864-strobe
+lines; banner typed through the monitor-char handshake; green channel
+dumped as PGM frames). Pure RTL sim ALREADY reproduces the zig-zag
+(user-confirmed match with board photos): every odd scanline displaced
++1 640H pixel vs its even partner, so the two scanlines of each font
+row disagree -> jagged edges on all glyphs. Mechanism: char_bit_stretch
+(the 2x pixel-stretch phase) free-runs across raster lines; the
+char_bit_count=0 latch branch preempts its toggle branch, making the
+per-line toggle count odd -> phase flips every scanline. FIX (verified
+in sim, scanline pairs now pixel-identical): anchor char_bit_stretch
+<= '0' in the line-start (external_frame_x_zero edge) branch. Upstream
+mega65-core candidate; behaviour is toolchain-independent (Vivado
+would render the same, given the same raster parity). En route, two
+eliminations: (1) ghdl-yosys negative integer division ((y-1)/2 in
+rain's yoffset) synthesizes with correct VHDL truncate-toward-zero
+semantics (leaf-tested exhaustively); (2) H39's termmem exoneration
+had a hole - termmemtest inferred RAM256X1S natively but the container
+forces RAM128X1D pairs via our lutram_s_map.v techmap (openXC7
+nextpnr-xilinx-era workaround). himbaechel packs all single-port
+DRAM variants natively (pack_dram.cc), so v28 drops the techmap
+entirely. Builds: container28 = v27 minus techmap (cpu 41.11 PASS,
+pixel 73.80 - best recent draw); container29 = v28 + rain fix.
+Board test: CTRL+* -> banner glyphs should have clean vertical edges.
+OSK row-offset (v19 symptom) is a SEPARATE hunt (viskbd render path).
