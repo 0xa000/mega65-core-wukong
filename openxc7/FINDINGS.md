@@ -1374,3 +1374,45 @@ entirely. Builds: container28 = v27 minus techmap (cpu 41.11 PASS,
 pixel 73.80 - best recent draw); container29 = v28 + rain fix.
 Board test: CTRL+* -> banner glyphs should have clean vertical edges.
 OSK row-offset (v19 symptom) is a SEPARATE hunt (viskbd render path).
+
+H42-UPDATE (2026-08-18 late): the anchor-only fix was NOT sufficient -
+the sim harness + user review of rendered frames exposed THREE defects
+in the rain.vhdl text pixel pipeline (the zig-zag was only the most
+visible): (1) free-running stretch phase (zig-zag, as described above);
+(2) the rotate scheme cannot fit 8 font pixels x 2 ticks in the 16-tick
+cell without a seam - depending on phase/guard, either the last font
+pixel lingers 3 ticks (glyphs grow an extra pixel on the right: user's
+'e'/'p' observation) or the first column ghosts at the cell end;
+(3) display order was b0-FIRST (rotate wraps b7 into the displayed bit
+0), shifting every glyph one pixel right and wrapping the rightmost
+font column to the cell's left edge (visible on 'm'/'p' whose rows use
+bit 0). FINAL FIX (commit c9d198b82): replace the shifter entirely -
+strobe-aligned char reload (reload replaces the 0-decrement, exact
+16-tick cells) + char_px indexed from char_bit_count msb-first.
+VERIFIED: automated per-cell check of the rendered frame against the
+termmem font ROM = 320/320 cells pixel-identical (zero mismatched
+scanline pairs, zero odd-width strokes). PITFALLS from this hunt:
+(a) x".." token-regex parsing of generated meminit VHDL picks up the 2
+signal-default tokens before the array -> off-by-two byte view that
+faked a "corrupt font" (asciifont.bin/pngprepare/mempacker all clean,
+verified against assets/ascii00-7f.png with PIL); (b) termmem.vhdl IS
+a GENERATED file (mempacker; banner carries local build date) - H15
+lesson applies; (c) odd-width-run detection on rendered frames misses
+even-width wrong-content artifacts - verify against the font ROM, not
+just internal consistency.
+
+H43 (OPEN, 2026-08-18): SYNTHESIZED rain netlist renders screen
+content ONE TEXT ROW shifted vs RTL sim (secure-header "REJECT - Wipe
+secure compartment" line, correctly blanked in RTL non-secure mode,
+becomes visible; typed text lands one row lower). Deterministic across
+frames; IDENTICAL with and without lutram_s_map techmap (techmap fully
+exonerated - frames bit-equal); present in pre-fix and fixed-source
+netlists alike. Localisation: content lags exactly one line starting
+at the header/screen boundary => prime suspect is the skip_rows/
+skip_bytes special row-advance branch (rain.vhdl, header->screen
+transition; osk_rasters_used unsigned-wrap condition + skip_rows*50
+multiply). Same symptom family as the v19 OSK row offset (viskbd).
+Next: VCD-probe skip_bytes/row_counter/line_screen_address FFs in the
+netlist sim at the boundary (names survive flattening). NOTE for board
+tests: if a REJECT row is visible on the board in matrix mode, H43 is
+hardware-real, not a sim artifact.
