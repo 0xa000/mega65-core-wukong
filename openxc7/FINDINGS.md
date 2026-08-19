@@ -1619,3 +1619,19 @@ the flow needs either CDC-path constraints, placement pinning for the DDR3
 fabric logic, or nextpnr inter-domain timing.
 TEST IN FLIGHT: container32 = v31 netlist + SEED=6. If it calibrates,
 placement-luck is proven.
+
+## H46 CONFIRMED (2026-08-19 23:15, board): DDR3 calibration = placement roulette
+container32 (IDENTICAL netlist to v31, SEED=6): BOOTS TO BASIC, busy LED
+UNLIT — DDR3 calibration completes. Same netlist, seed 5 = eternal busy;
+seed 6 = works. QED: no functional bug in the no-techmap netlist; native
+RAM128/256X1S packing fully exonerated; the lutram_s_map techmap was a
+placebo all along (its only effect was placement reshuffling). H46 final
+form: DDR3 calibration succeeds or fails with placement, prime suspect the
+clock81/270/324 cross-domain paths that nextpnr never times (H40 class), or
+coarse intra-domain modeling at 270/324. Practical flow consequence: EVERY
+build needs the busy-LED check after flash until the paths are constrained
+or nextpnr grows inter-domain timing; seed is part of the recipe. Techmap
+decision now cosmetic — keeping it in the Makefile is harmless but no
+longer load-bearing. Upstream angle: strengthens the case for the H40
+inter-domain timing gap issue (concrete hardware casualty: DDR3 calibration
+flipping with seed).
