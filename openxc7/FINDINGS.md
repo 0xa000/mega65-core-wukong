@@ -1549,3 +1549,29 @@ pre-fix), routes to 0 overused, SEED=5: cpuclock 30.30 MHz PASS at 20,
 pixelclock 67.49 MHz FAIL@81 (flash-safe band). skip_bytes still on FDREs.
 Preferred flash candidate; container30.bit (techmap) is the fallback rung,
 container29.bit the pre-H45 bisect rung.
+
+## BOARD RESULTS 2026-08-19 evening: v30 GOLDEN, v31 fails (H46), OSK issues (H47)
+- container30: BOOTS, matrix mode PERFECT — H42 (crisp glyphs) and H45 (no
+  REJECT row, text aligned) both hardware-confirmed. NEW GOLDEN BUILD.
+- container31 (identical flow minus lutram_s_map techmap): hangs with
+  expansionram-busy LED lit (LED0=busy, LED1=stuck, active-low-lit;
+  wukong.vhdl:687) and NO video — DDR3/expansionram never comes ready.
+  H46: no techmap-less build was EVER hardware-tested (v28 built, never
+  flashed; techmap in every good build v27/v29/v30) → himbaechel's native
+  RAM128/256X1S packing is functionally broken on hardware despite clean
+  routing. Techmap RESTORED in Makefile as REQUIRED; H46 = upstream hunt
+  (fasm/config of native S-variants vs the RAM128X1D mapping).
+- H47 (NEW): OSK on v30 oscillates vertically ~half char height during
+  slide-in; disable/re-enable stops the oscillation but the keyboard sits
+  at the WRONG position (partly below screen bottom). Split: dynamic
+  hunting in the live feedback loop (last_y_used -> osk_rasters_used ->
+  skip_rows/skip_bytes -> rendering) + a static offset in the final
+  position. Now that H45 made skip_bytes work, this path runs for the
+  first time on this port. Plan: extend rainleaf harness with
+  visual_keyboard to sim both symptoms.
+- MATH UNIT VERIFIED ON HARDWARE (serial monitor, v30): MULTOUT
+  0x12345678*0x9ABCDEF0 = 0x0B00EA4E242D2080 exact; DIVOUT 100/7 =
+  whole 0xE frac 0x49249249 exact. CPU multiplier + fd0 fast-divide
+  DSP48E1s all correct -> DSP reset audit hardware-confirmed for cpu0.
+  (Monitor quirk: use 8-digit addresses, 'm0FFD3770'; 7-digit parse
+  landed elsewhere.)
