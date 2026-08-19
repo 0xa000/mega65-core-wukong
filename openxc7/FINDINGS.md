@@ -1526,3 +1526,18 @@ own cells_sim.v, no Vivado) in upstream-issues/yosys-dsp-nonzero-srst[.md].
 v30 = v29 (techmap flow, renderer rewrite) + patched yosys 0.68. NOTE: yosys
 0.66 -> 0.68+patch is a toolchain jump; whole-netlist placement roulette
 applies. Build via SKIP_SYNTH=1 SEED=5 TIMING_ALLOW_FAIL=1 ./build.sh 30.
+
+## H44-FIXED / v30 BUILT (2026-08-19)
+First v30 pnr crashed on the H44 WEMUX hole with a new victim: the placer put
+audio0's left/right mic SRL16E delay lines (same wclk, different CE) in one
+SLICEM; router2 died reserving WEMUX_OUT for both nets. Root cause fixed in
+nextpnr-himbaechel (commit f249fbf9, fixes-integration-v2): xc7_logic_tile_valid
+now tracks the WE net alongside wclk and rejects mixed-WE slices (WEMUX_OUT is
+one per-slice signal shared by all LUTRAM WE / SRL CE pins). This also covers
+H44's original VCC-vs-real-WE DRAM crash — the lutram_s_map.v techmap is now
+belt-and-braces and could be retired in a later experiment.
+
+container30.bit (= v29 flow + patched yosys 0.68 + WE-aware placer, SEED=5):
+cpuclock 32.05 MHz PASS at 20, pixelclock 69.06 MHz FAIL at 81 (flash-safe
+band, v17..v29 all shipped there). Expected on hardware: crisp glyphs (H42),
+NO REJECT row, monitor text back up one row (H45).
