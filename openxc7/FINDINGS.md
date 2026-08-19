@@ -1635,3 +1635,23 @@ decision now cosmetic — keeping it in the Makefile is harmless but no
 longer load-bearing. Upstream angle: strengthens the case for the H40
 inter-domain timing gap issue (concrete hardware casualty: DDR3 calibration
 flipping with seed).
+
+## H48 CONFIRMED REAL (2026-08-19 23:30, board, v32): attic read path unstable, CPU-side
+BASIC-side test on container32 (typed via new vk_type.py virtual-key injector;
+$ was first mistyped as 4 — shift needs a two-phase chord, hold shift one
+poke before the key; fill went to decimal 48000000 harmlessly, redone with
+decimal 134217728 = $8000000):
+- fill 0..255, verify count of mismatches: run1 F=76, run2 F=165 (same
+  memory, no rewrites) -> READ path unstable, not writes.
+- PRINT PEEK of bytes 0,1,2 (expect 0,1,2): all three return 122 — fast
+  back-to-back reads serve one stale value.
+NOT a serial-monitor artifact (that was the H48 demotion theory — dead).
+Signature = marginal ready/latch handshake in the DDR3 controller <-> CPU
+bus CDC; same untimed-CDC class as H46, one level down: calibration passing
+does not mean the data path is sound. Attic has likely been marginal in
+EVERY build (v30 monitor flakiness now reinterpreted); placement sets
+severity. NEXT HUNT: sdram_controller_wukong.vhdl / slow_devices CDC audit
+(synchronizers on ready toggle + rdata latch enable), then constrain or fix.
+Until then: attic is NOT usable for real data.
+Board tools added: vk_type.py (virtual-key typing incl. shift chords),
+screendump.py (80x25 screen-code dump to text).
