@@ -1655,3 +1655,14 @@ severity. NEXT HUNT: sdram_controller_wukong.vhdl / slow_devices CDC audit
 Until then: attic is NOT usable for real data.
 Board tools added: vk_type.py (virtual-key typing incl. shift chords),
 screendump.py (80x25 screen-code dump to text).
+
+## H48 evidence addendum (user manual test, v32): read path WEDGES
+User-side loop (PRINT I,PEEK($8000000+I)): first run showed some correct
+values; second and all further runs returned the CONSTANT 8 for every
+address. Combined with F=76 -> F=165 degradation and the 122,122,122
+triple-read: the attic read path progressively DESYNCS and then wedges,
+serving one stale rdata value forever. Prime suspect narrowed: the
+request/ready TOGGLE handshake in the slow_devices <-> sdram_controller
+CDC — one dropped/doubled toggle edge permanently offsets the protocol
+(classic toggle-desync wedge). Likely reproducible in a two-clock sim of
+the controller glue; hunt there before touching timing.
