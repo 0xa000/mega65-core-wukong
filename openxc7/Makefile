@@ -72,12 +72,11 @@ analyze: import
 # Order-only dep: analyze re-runs each time (phony) but an existing
 # container.json is not clobbered by it — delete the json to force re-synth.
 # lutram_s_map.v techmap: dropped for v28 (himbaechel packs the S-variants
-# natively; techmap exonerated for rendering by bit-identical netlist sims),
-# then RESTORED for v29 as an H44 workaround: without it the packer clusters
-# a VCC-tied-WE DRAM with a real-WE DRAM in one slice and router2 setup dies
-# reserving WEMUX_OUT twice (crashed seeds 5 AND 6 on renderer netlists;
-# v28's seed-5 route was placement luck). Drop again once the packer gains
-# a same-WE-net clustering check.
+# natively), RESTORED for v29 as an H44 workaround (WEMUX_OUT double
+# reservation), RETIRED for v31: nextpnr's xc7_logic_tile_valid now enforces
+# one WE net per SLICEM (f249fbf9), which is the root fix for H44. If a
+# WEMUX crash ever reappears, reinsert `techmap -map lutram_s_map.v;`
+# between the delete and setattr lines below.
 container.json: | analyze
 	$(YOSYS) -m $(GHDL_PLUGIN) -p " \
 	  read_verilog xpm_cdc_impl.v; \
@@ -91,7 +90,6 @@ container.json: | analyze
 	  synth_xilinx -arch xc7 -flatten -abc9 -top $(TOP); \
 	  delete t:\$$print; \
 	  delete t:\$$scopeinfo; \
-	  techmap -map lutram_s_map.v; \
 	  setattr -mod -unset keep_hierarchy; \
 	  setattr -unset keep_hierarchy; \
 	  flatten; \

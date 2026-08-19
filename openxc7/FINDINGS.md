@@ -1541,3 +1541,11 @@ container30.bit (= v29 flow + patched yosys 0.68 + WE-aware placer, SEED=5):
 cpuclock 32.05 MHz PASS at 20, pixelclock 69.06 MHz FAIL at 81 (flash-safe
 band, v17..v29 all shipped there). Expected on hardware: crisp glyphs (H42),
 NO REJECT row, monitor text back up one row (H45).
+
+## v31 BUILT (2026-08-19): techmap retired, WE-check validated on full flow
+container31.bit = v30 flow minus lutram_s_map.v techmap (Makefile e9d):
+router2 setup clean (0 WEMUX errors on the netlist class that crashed 100%
+pre-fix), routes to 0 overused, SEED=5: cpuclock 30.30 MHz PASS at 20,
+pixelclock 67.49 MHz FAIL@81 (flash-safe band). skip_bytes still on FDREs.
+Preferred flash candidate; container30.bit (techmap) is the fallback rung,
+container29.bit the pre-H45 bisect rung.
