@@ -1454,3 +1454,75 @@ trusting a netlist-sim divergence (the techmap-vs-nomap bit-identical
 comparison remains valid - both sides carried the same artifact).
 Also from this hunt: osk_rasters_used bits 9:10 legitimately pruned
 (unread); wreduce narrowing skip_bytes 32->11 bits legitimate.
+
+## H45 (2026-08-19): yosys DSP48E1 packing drops nonzero sync-load constant — REJECT row on hardware
+Board result v29: boots to BASIC, matrix glyphs crisp (H42 CONFIRMED on hardware),
+but the REJECT banner row is visible = one-row text shift. This OVERTURNS H43:
+the netlist-sim divergence was real miscompilation, not a write_verilog artifact.
+
+Mechanism: rain.vhdl `if <osk cond> then skip_bytes <= skip_rows*50; else skip_bytes <= 50;`
+synth_xilinx (yosys 0.66) maps the multiply into a DSP48E1 (B=const 25, bit0
+const 0), absorbs the skip_bytes register into MREG, and absorbs the else-branch
+load-of-50 as RSTM = NOT(osk cond). RSTM resets M to ZERO, not 50 → skip_bytes=0
+whenever the OSK is off (i.e. always) → the header-exit advance (rain.vhdl:679)
+adds 0 → the first green text row re-fetches banner row 4 (REJECT, which rows
+3-4 blanking at rain.vhdl:904 no longer hides because row_counter is now 5) and
+all monitor text shifts down one row. Also AREG=1+MREG=1 replicates the
+skip_rows FF into AREG (latency OK). abc9 not involved (noabc netlist equally broken).
+Likely also the real cause of the v19 OSK row offset.
+
+Proof chain:
+- skiptest_synth.v + Vivado unisims DSP48E1 model: lsa stuck at 0 forever;
+  ghdl-direct netlist (no DSP): +50 per advance. TB = rainleaf/skiptest/tb_skip.v.
+- Pure-Verilog 15-line repro, no ghdl needed: rainleaf/skiptest/dspbug.v +
+  tb_dspbug.v. Behavioral sim +50/advance; synth_xilinx netlist stuck at 0.
+  Ready-made upstream yosys issue payload.
+
+Blast radius (rainleaf/skiptest/dspscan.py on container_v29.json): 109 DSP48E1,
+35 with a net-driven reset on an active internal register: rain RSTM (proven bad),
+20x RSTB in cpu0.fd0 (fast divide), 12 SID voices RSTB, framepacker RSTA/RSTM.
+Net-driven reset is only WRONG when the absorbed mux constant was nonzero —
+each site needs an RTL check, or fix yosys once.
+
+NEXT (v30): preferred = patch yosys xilinx_dsp pass (absorption must require
+reset/load value == 0), rebuild, resynth — fixes all 35 sites and is the
+upstream PR. Quick alternative = rain.vhdl shift-add workaround
+(skip_rows*32 + skip_rows*16 + skip_rows*2, no $mul → no DSP) fixes only the
+REJECT row. Upstream-issues item 10 (write_verilog claim) needs rewriting in
+light of H45. Header text not fitting horizontally is inherent: 50 chars x 16px
+= 800px > 720px active — not a regression.
+
+## H45-RESOLVED (2026-08-19): yosys patched, renderer pixel-perfect through synthesis
+Root cause pinpointed in yosys source: `techlibs/xilinx/xilinx_dsp.pmg`'s
+`in_dffe` subpattern guards `filter ff->type.in($dff,$dffe) ||
+param(ff, \SRST_VALUE).is_fully_zero()`, but `out_dffe` (MREG/PREG absorption)
+matched $sdff/$sdffe with NO reset-value check — a sync load of a nonzero
+constant became RSTM (reset to zero). microchip_dsp.pmg checks `srstZero`
+correctly; xilinx_dsp48a.pmg had the same hole.
+
+Fix: same one-line filter added to both out_dffe subpatterns. Local yosys tree
+(<work>/openxc7/yosys, v0.68+36) patched, committed on branch
+`xilinx-dsp-nonzero-srst` (a7f34c146); ghdl plugin rebuilt against it
+(<work>/openxc7/ghdl-yosys-plugin/ghdl.so, YOSYS_CONFIG=build/yosys-config).
+openxc7/Makefile now takes YOSYS/GHDL_PLUGIN vars, defaulting to the patched
+local pair.
+
+Verification ladder (all PASS):
+- dspbug.v pure-Verilog repro: pre-patch RSTM net-driven + sim 0/0/0; post-patch
+  DSP still inferred, register in fabric, sim == behavioral (250/300/350).
+- skiptest VHDL end-to-end through patched yosys+plugin: lsa +50/advance.
+- rainleaf full renderer resynth + 6-frame unisims netlist sim: 0 differing
+  pixels vs RTL golden on frames 3-5 (v29 flow had the rows-80+ shift).
+- v30 container.json: matrix skip_bytes on FDREs; 34 remaining net-driven DSP
+  resets all passed the now-universal is_fully_zero guard (legit).
+
+H43 FULLY RETRACTED: v29 rain_synth.v text was faithful (DSP .P drives
+skip_bytes[10:1], assign covers const bits) — there never was a write_verilog
+alias-drop; the netlist sims were correctly simulating a miscompiled design.
+
+Upstream: issue draft + fix.patch + self-contained repro (iverilog + yosys'
+own cells_sim.v, no Vivado) in upstream-issues/yosys-dsp-nonzero-srst[.md].
+
+v30 = v29 (techmap flow, renderer rewrite) + patched yosys 0.68. NOTE: yosys
+0.66 -> 0.68+patch is a toolchain jump; whole-netlist placement roulette
+applies. Build via SKIP_SYNTH=1 SEED=5 TIMING_ALLOW_FAIL=1 ./build.sh 30.

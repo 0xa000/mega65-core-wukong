@@ -33,6 +33,12 @@ VLOG_FILES = $(addprefix $(SRC)/,$(shell cat $(VLOG_LST))) \
 
 CHIPDB ?= ../../nextpnr-xilinx/chipdb
 NEXTPNR ?= ../../nextpnr-xilinx/build/nextpnr-xilinx
+
+# v30: patched local yosys (H45 fix: xilinx_dsp out_dffe must not absorb
+# nonzero sync-load constants as RSTM/RSTP) + matching ghdl plugin build.
+# Override with YOSYS=yosys GHDL_PLUGIN=ghdl to fall back to system 0.66.
+YOSYS ?= ../../yosys/build/yosys
+GHDL_PLUGIN ?= ../../ghdl-yosys-plugin/ghdl.so
 PRJXRAY_DB_DIR ?= /usr/share/xray/database
 XDC = $(SRC)/src/vhdl/wukong.xdc
 
@@ -73,7 +79,7 @@ analyze: import
 # v28's seed-5 route was placement luck). Drop again once the packer gains
 # a same-WE-net clustering check.
 container.json: | analyze
-	yosys -m ghdl -p " \
+	$(YOSYS) -m $(GHDL_PLUGIN) -p " \
 	  read_verilog xpm_cdc_impl.v; \
 	  read_verilog -I$(SRC)/src/verilog $(VLOG_FILES); \
 	  ghdl $(GHDL_FLAGS) $(GHDL_SYNTH_EXTRA) $(TOP); \
@@ -95,7 +101,7 @@ container.json: | analyze
 
 # Standalone synthesis of one VHDL entity: make sub-gs4510
 sub-%: analyze
-	yosys -m ghdl -p " \
+	$(YOSYS) -m $(GHDL_PLUGIN) -p " \
 	  read_verilog xpm_cdc_impl.v; \
 	  read_verilog -I$(SRC)/src/verilog $(VLOG_FILES); \
 	  ghdl $(GHDL_FLAGS) $(GHDL_SYNTH_EXTRA) $*; \
