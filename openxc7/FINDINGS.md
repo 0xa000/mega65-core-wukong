@@ -1587,3 +1587,17 @@ patterns (calibration remnants?). DISAMBIGUATE NEXT: CPU-side POKE/PEEK
 loop from BASIC (rules the serial monitor in or out) before hunting in
 ddr3_controller/sdram_controller_wukong. Note "boots with attic" never
 exercised data integrity — hyppo does not stress the attic.
+
+## H46/H48 UPDATE (2026-08-19 late): v28 attic probe — no hang, two conclusions
+User flashed container28 (no techmap, yosys 0.66): boots to BASIC, busy LED
+lit. Monitor read of $8000000 does NOT hang and returns the literal
+"ExtraRAM" placeholder that slow_devices.vhdl:568-584 serves when
+expansionram_eternally_busy='1' — PROOF that in no-techmap builds the DDR3
+controller never completes calibration and is declared eternally busy, while
+the rest of the machine runs normally (v28 boots; v31's no-video = same root,
+worse netlist/placement luck). H46 scope = the DDR3/expansionram cone only.
+BONUS for H48: the placeholder is CONSTANT data, yet the 16-byte read came
+back with 5 bytes corrupted to 01 (bytes 1-5) — so the varying-byte
+corruption seen on v30's attic is most likely a serial-monitor slow-device
+read-pacing artifact (stale bus value), NOT DDR3 corruption. v30 attic may be
+healthy; CPU-side BASIC PEEK/POKE loop is the deciding test.
