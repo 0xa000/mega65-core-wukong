@@ -1575,3 +1575,15 @@ container29.bit the pre-H45 bisect rung.
   DSP48E1s all correct -> DSP reset audit hardware-confirmed for cpu0.
   (Monitor quirk: use 8-digit addresses, 'm0FFD3770'; 7-digit parse
   landed elsewhere.)
+
+## H48 (2026-08-19 evening, NEW): DDR3 attic readable but byte-unstable on v30
+Serial-monitor test of attic at 28-bit $8000000 (live v30): writes mostly land,
+but every 16-byte read shows 1-3 corrupt bytes at VARYING positions across
+repeated reads of unchanged memory — including neighbor-duplication (byte N
+returning byte N-1's value). Stored data appears mostly intact; read path
+unstable (marginal read timing / CDC in ddr3 controller <-> CPU bus, or
+monitor slow-device access artifacts). Untouched regions show 01/02 fill
+patterns (calibration remnants?). DISAMBIGUATE NEXT: CPU-side POKE/PEEK
+loop from BASIC (rules the serial monitor in or out) before hunting in
+ddr3_controller/sdram_controller_wukong. Note "boots with attic" never
+exercised data integrity — hyppo does not stress the attic.
