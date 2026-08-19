@@ -1601,3 +1601,21 @@ back with 5 bytes corrupted to 01 (bytes 1-5) — so the varying-byte
 corruption seen on v30's attic is most likely a serial-monitor slow-device
 read-pacing artifact (stale bus value), NOT DDR3 corruption. v30 attic may be
 healthy; CPU-side BASIC PEEK/POKE loop is the deciding test.
+
+## H46 REFRAMED (2026-08-19 late): native S packing EXONERATED; placement-luck theory
+Netlist forensics: the DDR3/sdramctrl/slow_devices cone contains ZERO
+distributed RAM/SRL cells (only pin-locked PHY primitives, identical 101
+cells v30 vs v31); the ONLY native-S sites in no-techmap builds are termmem
+(128x RAM256X1S) and hdmi0.buf.0 (27x RAM128X1S); clock270 passes post-route
+timing in BOTH v30 and v31. Board evidence on v28 (no techmap, yosys 0.66,
+predates renderer fix — built 22:23 vs rewrite commit 23:14, so its zigzag +
+H45 shift are expected): matrix text READABLE and video WORKS → both native-S
+sites are functional on hardware. Therefore the techmap never fixed anything
+functionally — it reshuffled placement. H46 is now: DDR3 calibration
+succeeds/fails with placement luck; prime suspect = the controller's
+clock81/270/324 cross-domain paths, which nextpnr does not time AT ALL (H40
+lesson). Techmap: keep or drop becomes irrelevant once this is understood;
+the flow needs either CDC-path constraints, placement pinning for the DDR3
+fabric logic, or nextpnr inter-domain timing.
+TEST IN FLIGHT: container32 = v31 netlist + SEED=6. If it calibrates,
+placement-luck is proven.
