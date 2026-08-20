@@ -165,6 +165,17 @@ architecture behavioural of slow_devices is
   signal slow_access_request_toggle_sync2 : std_logic := '0';
   signal slow_access_request_toggle_sync3 : std_logic := '0';
 
+  -- openXC7/H48-CDC part 3, return direction: gs4510 (and the DMAgic
+  -- path) sample slow_access_rdata at the cpu edge that DETECTS the
+  -- ready toggle — as little as 12ns after both were launched here.
+  -- With cpu->pixel paths untimed, a slow-routed rdata bus is consumed
+  -- mid-flight (board: DMA probe read $A8 = $AA and $BD). Publish is
+  -- therefore flag-late: rdata is driven immediately (_int assignments)
+  -- while the ready toggle reaches the port two pixel cycles later,
+  -- guaranteeing 24ns+ of rdata settle before any consumer can react.
+  signal slow_access_ready_toggle_int    : std_logic := '0';
+  signal slow_access_ready_toggle_delay1 : std_logic := '0';
+
   signal expansionram_eternally_busy : std_logic := '1';
   signal expansionram_read_timeout : unsigned(23 downto 0) := to_unsigned(0,24);
 
@@ -301,6 +312,10 @@ begin
       slow_access_request_toggle_sync2 <= slow_access_request_toggle_sync1;
       slow_access_request_toggle_sync3 <= slow_access_request_toggle_sync2;
 
+      -- Flag-late publish: ready toggle trails the rdata port by 2 cycles
+      slow_access_ready_toggle_delay1 <= slow_access_ready_toggle_int;
+      slow_access_ready_toggle <= slow_access_ready_toggle_delay1;
+
       --last_expansionram_data_ready_toggle <= expansionram_data_ready_toggle;
 
       --if state /= Idle then
@@ -336,7 +351,7 @@ begin
               slow_access_rdata <= x"ff";
           end case;
           report "PUBLISH: HyperRAM timeout debug read";
-          slow_access_ready_toggle <= slow_access_request_toggle;
+          slow_access_ready_toggle_int <= slow_access_request_toggle;
         end if;
       end if;
 
@@ -421,12 +436,12 @@ begin
             slow_access_rdata(1) <= opl_sc;
             slow_access_rdata(2) <= opl_sc_128;
             slow_access_rdata(7 downto 3) <= (others => '0');
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
             report "PUBLISH: $7FEFFFF read";
             state <= Idle;
           elsif slow_access_address = x"7FFDF40" and sfx_emulation='1' then
             sfx_opl_adr <= slow_access_wdata;
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
             report "PUBLISH: $7FFDF40 read";
             slow_access_rdata <= sfx_opl_adr;
             state <= Idle;
@@ -435,11 +450,11 @@ begin
             opl_we <= slow_access_write;
             opl_data <= slow_access_wdata;
             report "PUBLISH: $7FFDF50 read";
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
             state <= OPL2Request;
           elsif slow_access_address = x"7FFDF60" and sfx_emulation='1' then
             slow_access_rdata <= unsigned(opl_kon(7 downto 0));
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
             report "PUBLISH: $7FFDF60 read";
             state <= Idle;
           elsif slow_access_address(27 downto 20) = x"FE" then
@@ -456,11 +471,11 @@ begin
                 slow_access_rdata(0) <= opl_kon(8);
               end if;
               report "PUBLISH: OPL2 read";
-              slow_access_ready_toggle <= slow_access_request_toggle;
+              slow_access_ready_toggle_int <= slow_access_request_toggle;
               state <= OPL2Request;
             else
               report "PUBLISH: Slow IO peripheral read";
-              slow_access_ready_toggle <= slow_access_request_toggle;
+              slow_access_ready_toggle_int <= slow_access_request_toggle;
               state <= Idle;
             end if;
           elsif slow_access_address(27 downto 8) = x"f0000" then
@@ -475,7 +490,7 @@ begin
             end if;
             state <= Idle;
             report "PUBLISH: Debug expansion RAM ready toggle";
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
 
           elsif slow_access_address(27)='1' then
             -- $8000000-$FFFFFFF = expansion RAM
@@ -515,7 +530,7 @@ begin
 --              state <= Idle;
 
 --              report "PUBLISH: expansionram_current_cache_line read";
---              slow_access_ready_toggle <= slow_access_request_toggle;
+--              slow_access_ready_toggle_int <= slow_access_request_toggle;
 --              -- If we are reading the last byte in the set we have, then tell
 --              -- hyperram controller to present the next data, if possible.
 --              if slow_access_address(2 downto 0) = "111" then
@@ -568,7 +583,7 @@ begin
             end case;
             state <= Idle;
             report "PUBLISH: Unmapped memory read";
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
           end if;
         end if;
 
@@ -598,7 +613,7 @@ begin
             end case;
             state <= Idle;
             report "PUBLISH: Externally busy expansion RAM read";
-            slow_access_ready_toggle <= slow_access_request_toggle;
+            slow_access_ready_toggle_int <= slow_access_request_toggle;
           elsif expansionram_busy = '0' then
             report "Preparing to access HyperRAM";
             -- Prepare request to HyperRAM
@@ -619,7 +634,7 @@ begin
               -- waiting for anything. So just return to the Idle state;
               state <= Idle;
               report "PUBLISH: Instant-acknowledgement of write";
-              slow_access_ready_toggle <= slow_access_request_toggle;
+              slow_access_ready_toggle_int <= slow_access_request_toggle;
 
               -- Update pre-fetched data when writing
               --if slow_access_address = slow_prefetched_address then
@@ -650,7 +665,7 @@ begin
           state <= Idle;
           slow_access_rdata <= expansionram_rdata;
           report "PUBLISH: Expansion RAM completion of read";
-          slow_access_ready_toggle <= slow_access_request_toggle;
+          slow_access_ready_toggle_int <= slow_access_request_toggle;
 
         --if slow_access_address(2 downto 0) /= "111" then
         --  -- Present the NEXT byte via the fast interface to the CPU
@@ -680,14 +695,14 @@ begin
         -- empty bus, as an absent cartridge would read.
         report "Cartridge port access on cartless target: returning $FF";
         slow_access_rdata <= x"FF";
-        slow_access_ready_toggle <= slow_access_request_toggle;
+        slow_access_ready_toggle_int <= slow_access_request_toggle;
         state <= Idle;
       when CartridgePortAcceptWait =>
         if cart_access_read_strobe = '1' then
           cart_access_request <= '0';
           report "PUBLISH: C64 cartridge port access complete";
           slow_access_rdata <= cart_access_rdata;
-          slow_access_ready_toggle <= slow_access_request_toggle;
+          slow_access_ready_toggle_int <= slow_access_request_toggle;
           state <= Idle;
         end if;
       end case;

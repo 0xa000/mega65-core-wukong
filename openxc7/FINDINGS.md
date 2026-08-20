@@ -1765,3 +1765,28 @@ latency cost = 2 pixel cycles (miss 5.0->6.0 cpu cycles, cache hit 2.0).
 Upstream candidate for mega65-core (helps any flow without cross-clock
 constraints; harmless under Vivado). gs4510 shadowram has a related
 "address a cycle early" trick (gs4510.vhdl ~4383) — different path.
+
+## H48 part 3 (2026-08-20 board v34): return-direction rdata race under DMA pacing
+v34 board: BASIC fill/verify F=0 TWICE (parts 1+2 hw-confirmed) — but
+hyperramtest's size probe (lpeek/lpoke = DMAgic) hit "$8000000 corrupted
+!= $BD (saw $A8, re-read yields $BD)". $A8 = $AA AND $BD — the previous
+transaction's byte ($AA) mixed with the new one: the rdata bus was
+sampled MID-FLIGHT. Correction to part-2 analysis: gs4510's
+read_data_copy samples slow_access_rdata at the cpu edge that DETECTS
+the ready toggle (12-36ns after publish depending on phase), NOT one
+cycle later as earlier claimed. BASIC PEEKs passed via phase/routing
+luck; DMA's fixed tight phasing and op volume exposed it.
+REPRO: atticsim P6c (transport skew on rdata toward the CPU, ready
+fast): 8/8 stale at 25/37ns skew against the pre-fix slow_devices.
+FIX (slow_devices.vhdl): flag-late publish — all internal completion
+sites drive slow_access_ready_toggle_int; the port gets it TWO pixel
+cycles later while slow_access_rdata is driven immediately. Every
+consumer (CPU load, DMAgic, monitor) then has 24ns+ of settled rdata
+before the flag can be observed, regardless of its sampling edge.
+Validated: P6c 0/8 at 13/25/37ns, request-direction P6 still clean,
+soaks clean. Latency: miss 6.0->7.0 cpu cycles, cache hit 2.0->3.0.
+The three H48 defects together: (1) wishbone stall misjudgment (v25
+register slice, wedge), (2) request-direction stale address (3FF sync),
+(3) return-direction stale data (flag-late). All one upstream story:
+nextpnr does not time cpu<->pixel crossings (H40); see
+nextpnr related-clocks plan for the tool-side fix.
