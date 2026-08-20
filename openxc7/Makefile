@@ -31,15 +31,20 @@ VLOG_FILES = $(addprefix $(SRC)/,$(shell cat $(VLOG_LST))) \
 	$(SRC)/src/verilog/ddr3_controller.v \
 	$(SRC)/src/verilog/ddr3_phy.v
 
-CHIPDB ?= ../../nextpnr-xilinx/chipdb
-NEXTPNR ?= ../../nextpnr-xilinx/build/nextpnr-xilinx
+# Legacy fork-flow PnR: nextpnr-xilinx was deleted 2026-08-20. This Makefile
+# is now synthesis-only (container.json); PnR runs via
+# himbaechel-wukong/mega65/build.sh (nextpnr-himbaechel, --device).
+#CHIPDB ?= ../../nextpnr-xilinx/chipdb
+#NEXTPNR ?= ../../nextpnr-xilinx/build/nextpnr-xilinx
 
 # v30: patched local yosys (H45 fix: xilinx_dsp out_dffe must not absorb
 # nonzero sync-load constants as RSTM/RSTP) + matching ghdl plugin build.
 # Override with YOSYS=yosys GHDL_PLUGIN=ghdl to fall back to system 0.66.
 YOSYS ?= ../../yosys/build/yosys
 GHDL_PLUGIN ?= ../../ghdl-yosys-plugin/ghdl.so
-PRJXRAY_DB_DIR ?= /usr/share/xray/database
+# openxc7/prjxray-db sparse clone (artix7 only), newer than the
+# prjxray-db-openxc7 system package at /usr/share/xray/database.
+PRJXRAY_DB_DIR ?= ../../prjxray-db
 XDC = $(SRC)/src/vhdl/wukong.xdc
 
 .PHONY: all import analyze
