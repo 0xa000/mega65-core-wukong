@@ -220,9 +220,18 @@ architecture tacoma_narrows of sdram_controller_wukong is
   -- The controller's alignment datapath is wire-dense and the placer pulls
   -- it into the (equally wire-dense) CPU neighbourhood when these paths are
   -- combinational; a register slice decouples the two placement-wise at the
-  -- cost of one 81 MHz cycle of attic latency. Note the FSM's *_CHECK_STALL
-  -- states sample stall one cycle after presenting stb, so with the
-  -- registered stall the check now sees the stall of exactly the stb cycle.
+  -- cost of one 81 MHz cycle of attic latency.
+  -- The FSM's stb/stall handshake decisions must use RAW wb_stall: this
+  -- master pulses stb for a single cycle, and UberDDR3 accepts a request
+  -- only when stall is low in that same cycle (drop otherwise). The
+  -- *_CHECK_STALL states sample stall one cycle after presenting stb —
+  -- with raw stall that is exactly the acceptance cycle. Routing the
+  -- registered wb_stall_r into these decisions instead (as v25 briefly
+  -- did) misjudges acceptance by one cycle: a refresh-induced stall rise
+  -- on the stb cycle silently drops the request while the FSM proceeds to
+  -- WAIT_ACK and wedges forever (H48), and a stall fall re-issues an
+  -- already-accepted request, corrupting a later read. wb_stall_r remains
+  -- only for the sdram_stall debug output.
   signal wb_stall_r : std_logic := '1';
   signal wb_ack_r   : std_logic := '0';
   signal wb_rdata_r : std_logic_vector(127 downto 0) := (others => '0');
@@ -302,7 +311,12 @@ begin
     );
 
 
-  process (wdata) is
+  -- NOTE: address must be in the sensitivity list (upstream had only
+  -- wdata) — otherwise simulation leaves the select/data at a stale byte
+  -- offset when consecutive writes differ only in address, and the
+  -- write-miss adoption path corrupts the cache line. Synthesis was
+  -- unaffected (treated as combinational either way).
+  process (wdata, address) is
   begin
 
     write_burst_data   <= (others => '0');
@@ -698,7 +712,7 @@ begin
                 latched_address <= address;
                 busy <= '1';
 
-                if wb_stall_r = '0' then
+                if wb_stall = '0' then
                   wb_stb  <= '1';
                   wb_we   <= '0';
                   wb_addr <= "0" & std_logic_vector(address(26 downto 4));
@@ -778,7 +792,7 @@ begin
 
                 busy <= '1';
 
-                if wb_stall_r = '0' then
+                if wb_stall = '0' then
                   wb_stb   <= '1';
                   wb_we    <= '1';
                   wb_addr  <= write_cache_address;
@@ -795,7 +809,7 @@ begin
 
           when SDRAM_READ_WAIT_STALL =>
 
-            if wb_stall_r = '0' then
+            if wb_stall = '0' then
                 wb_stb  <= '1';
                 wb_we   <= '0';
                 wb_addr <= "0" & std_logic_vector(latched_address(26 downto 4));
@@ -804,7 +818,7 @@ begin
 
           when SDRAM_WRITE_WAIT_STALL =>
 
-            if wb_stall_r = '0' then
+            if wb_stall = '0' then
                 wb_stb      <= '1';
                 wb_we       <= '1';
                 wb_addr     <= write_burst_address_latched;
@@ -815,7 +829,7 @@ begin
 
           when SDRAM_READ_CHECK_STALL =>
 
-            if wb_stall_r = '1' then
+            if wb_stall = '1' then
               sdram_state <= SDRAM_READ_WAIT_STALL;
             elsif wb_ack_r = '1' then
               rdata             <= unsigned(read_burst_byte);
@@ -841,7 +855,7 @@ begin
 
           when SDRAM_WRITE_CHECK_STALL =>
 
-            if wb_stall_r = '1' then
+            if wb_stall = '1' then
               sdram_state <= SDRAM_WRITE_WAIT_STALL;
             elsif wb_ack_r = '1' then
               sdram_state <= IDLE;

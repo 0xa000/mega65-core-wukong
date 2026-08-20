@@ -1666,3 +1666,61 @@ request/ready TOGGLE handshake in the slow_devices <-> sdram_controller
 CDC — one dropped/doubled toggle edge permanently offsets the protocol
 (classic toggle-desync wedge). Likely reproducible in a two-clock sim of
 the controller glue; hunt there before touching timing.
+
+## H48 ROOT CAUSE FOUND + FIXED (2026-08-20, atticsim differential harness)
+The wedge is NOT the slow_devices<->sdram_controller toggle CDC (both run
+on pixelclock — there is no clock crossing there), and NOT untimed-CDC at
+all: it is a Wishbone-pipelined handshake protocol bug introduced by the
+v25 register slice, plus two accomplices.
+
+Mechanism (proven in sim, himbaechel-wukong/atticsim/):
+1. sdram_controller_wukong pulses wb_stb for ONE cycle. UberDDR3 accepts a
+   request only if o_wb_stall=0 in that same cycle (ddr3_controller.v:3795)
+   and raises stall SPONTANEOUSLY when a refresh sequence starts
+   (ddr3_controller.v:803) — a stb pulse into a rising stall is silently
+   dropped.
+2. The v25 register slice changed the FSM's stall checks from raw wb_stall
+   to wb_stall_r (one cycle stale). The *_CHECK_STALL states sample stall
+   one cycle after presenting stb — with RAW stall that is exactly the
+   acceptance cycle (the original design was correct); with wb_stall_r the
+   FSM misjudges acceptance by one cycle:
+   - stall rises on the stb cycle  -> request dropped, FSM thinks accepted,
+     parks in WAIT_ACK forever -> busy stuck high -> WEDGE;
+   - stall falls on the stb cycle  -> request accepted, FSM thinks stalled,
+     re-issues -> double transaction -> stray ack can serve a later read
+     with the previous read's data (the 1-3 corrupt bytes / neighbor
+     duplication seen on the board pre-wedge).
+3. Accomplice A (upstream 42d32707c): slow_devices' ExpansionRAMReadWait
+   timeout was disabled (decrement now only in CartridgePort states), so a
+   missing data_ready strobe waits forever.
+4. Accomplice B (our H26 CPU watchdog): gs4510 times out after 1024 cycles
+   and consumes whatever stale slow_access_rdata holds -> every PEEK
+   returns one constant forever. All board symptoms explained; with
+   refresh every ~630 cycles at 81MHz the per-read drop probability makes
+   a wedge near-certain within a few hundred PEEKs.
+
+Sim proof: atticsim harness (real slow_devices + real sdram_controller RTL,
+behavioral UberDDR3 wishbone model with drop-on-stall semantics, gs4510-
+faithful CPU driver incl. H26 timeout). Directed 1-cycle stall pulse swept
+over issue offsets: k=2 -> drop, WAIT_ACK wedge, busy stuck (exact
+prediction); k=1 -> accepts+2 double-issue. Randomized refresh soak
+wedged the same way.
+
+FIX (sdram_controller_wukong.vhdl): the six stb/stall handshake decisions
+(IDLE read+write issue, READ/WRITE_WAIT_STALL, READ/WRITE_CHECK_STALL)
+reverted to RAW wb_stall; the register slice stays on the heavy returns
+(wb_ack_r/wb_rdata_r/debug_r pair — must stay together, ack qualifies
+rdata). After fix: all 16 sweep offsets pass (genuine drop at k=2 detected
+via CHECK_STALL and re-issued), soak 617/8 + aggressive 97/5: 12954
+transactions, 61 refresh drops all transparently retried, 0 mismatches,
+0 timeouts.
+
+BONUS BUG (found by the harness, fixed): the write_burst_data/select
+process was sensitive to wdata only (upstream bug) — stale byte-offset on
+consecutive same-data writes corrupts the write-cache adoption path in
+SIMULATION (synthesis unaffected). Added address to the sensitivity list.
+
+Board verdict pending v33. Upstream candidates: the stall-handshake
+correctness note (upstream original is correct; keep as documentation),
+the sensitivity-list fix, and the slow_devices ReadWait timeout removal
+(report to mega65-core with this analysis).
