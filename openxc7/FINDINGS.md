@@ -1724,3 +1724,15 @@ Board verdict pending v33. Upstream candidates: the stall-handshake
 correctness note (upstream original is correct; keep as documentation),
 the sensitivity-list fix, and the slow_devices ReadWait timeout removal
 (report to mega65-core with this analysis).
+
+## Attic read-line cache (2026-08-20, perf step 1, v34 candidate)
+sdram_controller_wukong now keeps the last 128-bit line returned by a DDR3
+read (previously served 1 byte, discarded 15) and serves same-line reads
+from the IDLE fast path without a wishbone round trip. Coherence: write
+cache is checked first on reads (newer bytes shadowed via select bits);
+the write-miss flush invalidates a matching read line (the one staleness
+hazard — dropping the select shadowing). atticsim P4: in-line reads 5.0 ->
+2.0 cpu cycles (sequential scans ~2.3x); P5 coherence torture + P2 fresh-
+line stall sweep + locality-biased soak all clean. Next steps if wanted:
+next-line prefetch (silent_read plumbing exists), then the full upstream
+current_cache_line/slow_prefetched fast path.

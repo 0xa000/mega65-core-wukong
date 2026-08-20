@@ -237,6 +237,20 @@ architecture tacoma_narrows of sdram_controller_wukong is
   signal wb_rdata_r : std_logic_vector(127 downto 0) := (others => '0');
   signal debug_r    : std_logic_vector(31 downto 0) := (others => '0');
 
+  -- Last-read-line cache: every DDR3 read returns a full 128-bit line of
+  -- which we previously served one byte and discarded fifteen. Keep the
+  -- line and serve subsequent same-line reads from the IDLE fast path
+  -- (like write-cache hits), skipping the wishbone round trip.
+  -- Coherence: the write cache is checked FIRST on reads, so any byte
+  -- written since capture is served from there (its select bit is set).
+  -- The one staleness hazard is the write-cache flush clearing those
+  -- select bits: the write-miss adoption path therefore invalidates a
+  -- read line matching the line being flushed.
+  type read_line_t is array (0 to 15) of unsigned(7 downto 0);
+  signal read_line_data  : read_line_t := (others => (others => '0'));
+  signal read_line_addr  : unsigned(26 downto 4) := (others => '0');
+  signal read_line_valid : std_logic := '0';
+
   signal reset_n_int : std_logic := '0';
   signal debug : std_logic_vector(31 downto 0);
 
@@ -423,6 +437,7 @@ begin
       write_cache_data     <= (others => '0');
       write_cache_address  <= (others => '0');
       write_cache_select   <= (others => '0');
+      read_line_valid      <= '0';
 
     else
       if rising_edge(pixelclock) then
@@ -707,6 +722,13 @@ begin
                 sdram_state       <= IDLE;
                 --busy              <= '0';
 
+              elsif read_line_valid = '1' and address(26 downto 4) = read_line_addr then
+
+                -- Read-line cache hit: serve without a wishbone round trip
+                rdata             <= read_line_data(to_integer(address(3 downto 0)));
+                data_ready_toggle <= '1';
+                sdram_state       <= IDLE;
+
               else
 
                 latched_address <= address;
@@ -790,6 +812,14 @@ begin
                 write_burst_data_latched    <= write_cache_data;
                 write_burst_select_latched  <= write_cache_select;
 
+                -- Flushing this line drops the write-cache shadowing of its
+                -- dirty bytes; a read line holding the pre-write content
+                -- would go stale — invalidate it. (write_cache_address here
+                -- still reads the OLD line, the one being flushed.)
+                if write_cache_address(22 downto 0) = std_logic_vector(read_line_addr) then
+                  read_line_valid <= '0';
+                end if;
+
                 busy <= '1';
 
                 if wb_stall = '0' then
@@ -838,6 +868,11 @@ begin
               data_ready_toggle <= '1';
               sdram_state       <= IDLE;
               busy              <= '0';
+              for b in 0 to 15 loop
+                read_line_data(b) <= unsigned(wb_rdata_r(b*8+7 downto b*8));
+              end loop;
+              read_line_addr  <= latched_address(26 downto 4);
+              read_line_valid <= '1';
             else
               sdram_state <= SDRAM_READ_WAIT_ACK;
             end if;
@@ -851,6 +886,11 @@ begin
               data_ready_toggle <= '1';
               sdram_state       <= IDLE;
               busy              <= '0';
+              for b in 0 to 15 loop
+                read_line_data(b) <= unsigned(wb_rdata_r(b*8+7 downto b*8));
+              end loop;
+              read_line_addr  <= latched_address(26 downto 4);
+              read_line_valid <= '1';
             end if;
 
           when SDRAM_WRITE_CHECK_STALL =>
