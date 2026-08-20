@@ -1736,3 +1736,32 @@ hazard — dropping the select shadowing). atticsim P4: in-line reads 5.0 ->
 line stall sweep + locality-biased soak all clean. Next steps if wanted:
 next-line prefetch (silent_read plumbing exists), then the full upstream
 current_cache_line/slow_prefetched fast path.
+
+## H48 part 2 (2026-08-20 board v33 + atticsim): request-bus CDC race found + fixed
+Board v33: wedge GONE (F improves run-over-run, protocol fix holds), but
+fill/verify still corrupt: F=76 on run1 (EXACTLY matching v32 run1 across
+different placements!), F=45 on run2. CPU-side PEEK forensics: transient
+neighbor-duplication (byte n returns byte n-1's value, heals on re-read)
++ persistent zeros (bytes never written, heal on rewrite). Mechanism:
+gs4510 launches slow_access address/wdata/write AND the request toggle on
+the same cpuclock edge; slow_devices samples on pixel edges 12-24ns later;
+nextpnr leaves cpuclock->pixelclock UNTIMED (H40) -> fast 1-bit toggle +
+slow multi-bit bus = slow_devices services a STALE ADDRESS: reads return
+the previous byte, writes land on the previous address. Phase-of-issue
+dependent -> deterministic per interpreter cycle stream -> identical F=76
+for identical program history across builds (the smoking-gun coincidence).
+Also explains v28's corrupted placeholder reads (address-muxed constant)
+and monitor-path corruption (same gs4510 slow bus machinery).
+REPRO: atticsim P6 with 26ns transport skew on the request bus: 8/8 ops
+corrupted against pre-fix slow_devices.
+FIX (slow_devices.vhdl, CPU semantics preserved; the alternative — gs4510
+launching data one cpu cycle before the toggle — was prototyped but
+rejected to avoid touching CPU bus timing): 3-stage synchronizer on
+slow_access_request_toggle; request detection + last-toggle bookkeeping
+use sync3. Bus gets >=36ns settle before triage, 48ns before the address
+is latched for the DDR3 issue; metastability handled. Validated: P6
+clean at 26/34ns skew, soaks clean with 26ns skew permanently applied,
+latency cost = 2 pixel cycles (miss 5.0->6.0 cpu cycles, cache hit 2.0).
+Upstream candidate for mega65-core (helps any flow without cross-clock
+constraints; harmless under Vivado). gs4510 shadowram has a related
+"address a cycle early" trick (gs4510.vhdl ~4383) — different path.

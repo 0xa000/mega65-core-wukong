@@ -152,6 +152,19 @@ architecture behavioural of slow_devices is
 
   signal slow_access_last_request_toggle : std_logic := '0';
 
+  -- openXC7/H48-CDC: 3-stage synchronizer for the request toggle.
+  -- gs4510 flips the toggle on the same cpuclock edge it drives
+  -- address/wdata/write, and nextpnr does not time cpuclock->pixelclock
+  -- paths — so acting on the raw toggle can sample the (multi-bit,
+  -- slower-routed) bus before it settles, servicing a stale address:
+  -- reads return the previous byte, writes land on the previous address
+  -- (wukong v32/v33 attic corruption). Detecting the request on sync3
+  -- guarantees the bus >=3 pixel cycles (36ns+) of settle without any
+  -- change to CPU-side semantics, and handles metastability properly.
+  signal slow_access_request_toggle_sync1 : std_logic := '0';
+  signal slow_access_request_toggle_sync2 : std_logic := '0';
+  signal slow_access_request_toggle_sync3 : std_logic := '0';
+
   signal expansionram_eternally_busy : std_logic := '1';
   signal expansionram_read_timeout : unsigned(23 downto 0) := to_unsigned(0,24);
 
@@ -284,6 +297,10 @@ begin
 
     if rising_edge(pixelclock) then
 
+      slow_access_request_toggle_sync1 <= slow_access_request_toggle;
+      slow_access_request_toggle_sync2 <= slow_access_request_toggle_sync1;
+      slow_access_request_toggle_sync3 <= slow_access_request_toggle_sync2;
+
       --last_expansionram_data_ready_toggle <= expansionram_data_ready_toggle;
 
       --if state /= Idle then
@@ -355,7 +372,7 @@ begin
           expansionram_read <= '0';
           expansionram_write <= '0';
 
-          if slow_access_last_request_toggle /= slow_access_request_toggle then
+          if slow_access_last_request_toggle /= slow_access_request_toggle_sync3 then
             if slow_access_write='1' then
               report "SLOWWRITE request for $" & to_hexstring(slow_access_address)
                 & " <= $" & to_hexstring(slow_access_wdata)
@@ -556,7 +573,7 @@ begin
         end if;
 
         -- Note toggle state
-        slow_access_last_request_toggle <= slow_access_request_toggle;
+        slow_access_last_request_toggle <= slow_access_request_toggle_sync3;
       when OPL2Request =>
         -- we might be out of phase with the 40MHz clock of the OPL, so we
         -- wait an extra cycle to make sure the write gets latched.
