@@ -131,32 +131,40 @@ module xpm_cdc_handshake #(
         output wire dest_req
     );
 
-    // src domain: capture data while src_send high
-    reg [WIDTH-1:0] src_hsdata;
-    reg src_sendd;
+    // Structure follows Vivado's xpm_cdc.sv (2023.2) register for register:
+    // - the request sent across is the REGISTERED send (src_sendd), launched on
+    //   the same src edge that loads src_hsdata, so data never trails the request;
+    // - with DEST_EXT_HSK=0, dest_req is a ONE-cycle pulse per transfer, one cycle
+    //   after dest_out is loaded (an earlier version here held it high for the whole
+    //   handshake, ~14 dest cycles, and vga_to_hdmi queued each audio sample ~14x).
+
+    // src domain
+    reg src_sendd = 1'b0;
+    reg [WIDTH-1:0] src_hsdata = {WIDTH{1'b0}};
     always @(posedge src_clk) begin
-        if (src_send && !src_sendd)
+        src_sendd <= src_send;
+        if (!src_sendd)
             src_hsdata <= src_in;
     end
-    always @(posedge src_clk) src_sendd <= src_send;
 
-    // send flag to dest domain
-    (* ASYNC_REG = "TRUE" *) reg [DEST_SYNC_FF-1:0] req_sync;
-    always @(posedge dest_clk) req_sync <= {req_sync[DEST_SYNC_FF-2:0], src_send};
-    wire dest_req_i = req_sync[DEST_SYNC_FF-1];
+    // request to dest domain
+    (* ASYNC_REG = "TRUE" *) reg [DEST_SYNC_FF-1:0] req_sync = {DEST_SYNC_FF{1'b0}};
+    always @(posedge dest_clk) req_sync <= {req_sync[DEST_SYNC_FF-2:0], src_sendd};
+    wire dest_req_sync = req_sync[DEST_SYNC_FF-1];
 
-    // capture data into dest domain on req rise
-    reg dest_req_d;
+    reg dest_req_ff = 1'b0;
+    reg dest_req_ext_ff = 1'b0;
     always @(posedge dest_clk) begin
-        dest_req_d <= dest_req_i;
-        if (dest_req_i && !dest_req_d)
+        dest_req_ff <= dest_req_sync;
+        if (!dest_req_ff && dest_req_sync)
             dest_out <= src_hsdata;
+        dest_req_ext_ff <= DEST_EXT_HSK ? dest_req_sync : (dest_req_sync & ~dest_req_ff);
     end
-    assign dest_req = dest_req_d;
+    assign dest_req = dest_req_ext_ff;
 
-    // ack path back to src domain
-    wire ack_src = DEST_EXT_HSK ? dest_ack : dest_req_d;
-    (* ASYNC_REG = "TRUE" *) reg [SRC_SYNC_FF-1:0] ack_sync;
+    // ack back to src domain
+    wire ack_src = DEST_EXT_HSK ? dest_ack : dest_req_ff;
+    (* ASYNC_REG = "TRUE" *) reg [SRC_SYNC_FF-1:0] ack_sync = {SRC_SYNC_FF{1'b0}};
     always @(posedge src_clk) ack_sync <= {ack_sync[SRC_SYNC_FF-2:0], ack_src};
     assign src_rcv = ack_sync[SRC_SYNC_FF-1];
 
