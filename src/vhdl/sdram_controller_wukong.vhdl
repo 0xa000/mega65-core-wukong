@@ -252,6 +252,10 @@ architecture tacoma_narrows of sdram_controller_wukong is
   signal read_line_valid : std_logic := '0';
 
   signal reset_n_int : std_logic := '0';
+  signal reset_sync  : std_logic_vector(2 downto 0) := (others => '1');
+  -- synchronizer: keep the stages in separate flip-flops, close together (never an SRL)
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of reset_sync : signal is "TRUE";
   signal debug : std_logic_vector(31 downto 0);
 
   --signal stuck_int : std_logic := '0';
@@ -259,7 +263,23 @@ architecture tacoma_narrows of sdram_controller_wukong is
 
 begin
 
-  reset_n_int <= not reset;
+  -- Synchronise the reset into the controller clock domain. The incoming
+  -- reset is released by a register on clk_in (clocking50mhz locked_sync),
+  -- which is PLL-related to pixelclock with only 0.247 ns between edges;
+  -- driven straight into UberDDR3's ~850 synchronous resets, the release
+  -- could land on different pixelclock edges in different parts of the
+  -- controller depending on placement. Release now happens from a single
+  -- pixelclock register. This was the suspected cause of the per-placement
+  -- DDR3 calibration failures (H46); board tests with it in place (v40,
+  -- v41) still fail on some seeds, so H46 has another cause and this is
+  -- kept as correct reset synchronisation, not as the fix.
+  process(pixelclock)
+  begin
+    if rising_edge(pixelclock) then
+      reset_sync <= reset_sync(1 downto 0) & reset;
+      reset_n_int <= not reset_sync(2);
+    end if;
+  end process;
 
   --stuck <= stuck_int;
 
@@ -428,7 +448,7 @@ begin
 
   process(pixelclock) is
   begin
-    if reset = '1' then
+    if reset_sync(2) = '1' then   -- synchronised release (H46), see above
       busy              <= '1';
       calib_complete    <= '0';
       data_ready_toggle <= '0';
