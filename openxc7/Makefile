@@ -83,6 +83,14 @@ analyze: import
 # No techmap-less build ever worked on the board (v28 was never flashed);
 # himbaechel's native S-variant packing appears functionally broken on hw.
 # Keep the techmap until H46 is root-caused upstream.
+# ABC9_D (ps, optional): ABC delay target. Without it ABC maps the whole
+# flattened design against one global depth (the CPU's), and area recovery
+# lets 81 MHz pixel-domain logic grow to that depth. A delay target alone
+# does not help (ABC falls back to the global best when it cannot be met).
+# ABC_SPLIT (optional): module name patterns kept as separate modules
+# through synth_xilinx, so ABC maps each against its own depth; flattened
+# afterwards. Modules must not drive 'Z' onto shared buses (tribuf -merge
+# only sees what is flattened), so viciv cannot be split.
 container.json: | analyze
 	$(YOSYS) -m $(GHDL_PLUGIN) -p " \
 	  read_verilog xpm_cdc_impl.v; \
@@ -91,8 +99,10 @@ container.json: | analyze
 	  ghdl $(GHDL_FLAGS) $(GHDL_SYNTH_EXTRA) uart_rx_buffered; \
 	  ghdl $(GHDL_FLAGS) $(GHDL_SYNTH_EXTRA) uart_tx_ctrl; \
 	  hierarchy -top $(TOP); \
+	  $(if $(ABC_SPLIT),setattr -mod -set keep_hierarchy 1 $(ABC_SPLIT);) \
 	  flatten; \
 	  tribuf -merge -logic; \
+	  $(if $(ABC9_D),scratchpad -set abc9.D $(ABC9_D);) \
 	  synth_xilinx -arch xc7 -flatten -abc9 -top $(TOP); \
 	  delete t:\$$print; \
 	  delete t:\$$scopeinfo; \
