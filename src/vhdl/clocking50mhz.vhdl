@@ -49,6 +49,9 @@ architecture RTL of clocking50mhz is
   signal locked_pll_cpu      : std_logic;
   signal locked_pll_eth      : std_logic;
   signal locked_sync         : std_logic_vector(2 downto 0) := (others => '0');
+  -- synchronizer: keep the stages in separate flip-flops, close together (never an SRL)
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of locked_sync : signal is "TRUE";
 
 begin
 

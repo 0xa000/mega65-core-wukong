@@ -42,6 +42,9 @@ architecture synth of audio_clock is
 
     signal locked   : std_logic;     -- MMCM lock status
     signal locked_sync : std_logic_vector(2 downto 0) := (others => '0');
+    -- synchronizer: keep the stages in separate flip-flops, close together (never an SRL)
+    attribute ASYNC_REG : string;
+    attribute ASYNC_REG of locked_sync : signal is "TRUE";
     signal clk_60_u : std_logic;     -- 60MHz unbuffered clock
     signal clk_60   : std_logic;     -- 60MHz intermediate clock
     signal clk_u    : std_logic;     -- unbuffered output clock
