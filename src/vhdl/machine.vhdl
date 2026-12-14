@@ -1792,6 +1792,7 @@ begin
 
       porta_pins => porta_pins,
       portb_pins => portb_pins,
+      portb_charge_pins => portb_charge_pins,
       capslock_key => caps_lock_key,
       keyboard_column8_out => keyboard_column8,
       key_left => keyleft,

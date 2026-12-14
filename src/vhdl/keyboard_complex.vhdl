@@ -171,6 +171,7 @@ begin
       clk => cpuclock,
       porta_pins => porta_pins,
       portb_pins => portb_pins,
+      portb_charge_pins => portb_charge_pins,
       keyboard_column8_out => keyboard_column8_out,
       key_left => key_left,
       key_up => key_up,
