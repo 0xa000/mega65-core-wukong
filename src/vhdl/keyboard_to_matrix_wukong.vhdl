@@ -95,16 +95,18 @@ begin
                     end if;
 
                 elsif state = 5 then
-                    -- Activate column.
+                    -- Activate column: pull it low and leave the others undriven. Driving the other
+                    -- columns high shorts a high column to the low one through two keys on the same
+                    -- row (e.g. SHIFT LOCK + X), so that row then reads as not pressed.
                     case column is
-                        when 0 => porta_pins <= "11111110";
-                        when 1 => porta_pins <= "11111101";
-                        when 2 => porta_pins <= "11111011";
-                        when 3 => porta_pins <= "11110111";
-                        when 4 => porta_pins <= "11101111";
-                        when 5 => porta_pins <= "11011111";
-                        when 6 => porta_pins <= "10111111";
-                        when 7 => porta_pins <= "01111111";
+                        when 0 => porta_pins <= "ZZZZZZZ0";
+                        when 1 => porta_pins <= "ZZZZZZ0Z";
+                        when 2 => porta_pins <= "ZZZZZ0ZZ";
+                        when 3 => porta_pins <= "ZZZZ0ZZZ";
+                        when 4 => porta_pins <= "ZZZ0ZZZZ";
+                        when 5 => porta_pins <= "ZZ0ZZZZZ";
+                        when 6 => porta_pins <= "Z0ZZZZZZ";
+                        when 7 => porta_pins <= "0ZZZZZZZ";
                     end case;
                     counter := 192;
                     state := 6;
