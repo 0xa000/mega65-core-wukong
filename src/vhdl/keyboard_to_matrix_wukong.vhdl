@@ -42,7 +42,12 @@ begin
         );
 
     process (clk)
-        variable counter    : integer range 0 to 255       := 0;
+        -- Wait after each column, so that a full matrix scan takes about 10 ms (8 x 50000 cycles at
+        -- 40.5 MHz). Each key is then sampled less often than a C64 key switch bounces (a few ms),
+        -- so a bounce shows up in at most one sample and cannot become a second key press. At the
+        -- old rate (about 120 us per scan) every bounce was seen, and typing doubled letters.
+        constant column_gap : integer := 50000;
+        variable counter    : integer range 0 to column_gap := 0;
         variable state      : integer range 0 to 15        := 0;
         variable column     : integer range 0 to 7         := 0;
         variable portb_debounced  : std_logic_vector(7 downto 0) := (others => '1');
@@ -124,7 +129,7 @@ begin
                         column := column + 1;
                     end if;
 
-                    counter := 255;
+                    counter := column_gap;
                     state := 0;
                 end if;
             else
