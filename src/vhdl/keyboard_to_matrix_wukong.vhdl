@@ -47,6 +47,10 @@ begin
         -- so a bounce shows up in at most one sample and cannot become a second key press. At the
         -- old rate (about 120 us per scan) every bounce was seen, and typing doubled letters.
         constant column_gap : integer := 50000;
+        -- Settling time between activating a column and sampling the rows (about 20 us). The rows
+        -- and the inactive columns float, held only by the weak internal pull-ups, so a disturbed
+        -- line takes microseconds to recover, and any low sample counts as a pressed key.
+        constant settle_time : integer := 800;
         variable counter    : integer range 0 to column_gap := 0;
         variable state      : integer range 0 to 15        := 0;
         variable column     : integer range 0 to 7         := 0;
@@ -94,8 +98,12 @@ begin
                     state := 4;
 
                 elsif state = 4 then
-                    -- Wait until input clear.
+                    -- Wait until input clear, then release the (charged) columns, so that
+                    -- activating a column only switches that column's driver. Any switching
+                    -- glitch is followed by the settling time before the rows are sampled.
                     if portb_pins = "11111111" then
+                        porta_pins <= (others => 'Z');
+                        counter := 32;
                         state := 5;
                     end if;
 
@@ -113,9 +121,14 @@ begin
                         when 6 => porta_pins <= "Z0ZZZZZZ";
                         when 7 => porta_pins <= "0ZZZZZZZ";
                     end case;
+                    counter := settle_time;
+                    state := 7;
+
+                elsif state = 7 then
+                    -- Settled: sample the rows from here.
+                    portb_debounced := (others => '1');
                     counter := 192;
                     state := 6;
-                    portb_debounced := (others => '1');
 
                 elsif state = 6 then
 
